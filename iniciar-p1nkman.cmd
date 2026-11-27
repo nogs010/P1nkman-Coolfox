@@ -1,0 +1,69 @@
+@echo off
+setlocal EnableExtensions DisableDelayedExpansion
+rem Perfil P1nkman-Coolfox (meu-pc-v2) - Ryzen 5 5600X + RTX 3060 12GB + 16GB RAM
+if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\paulo\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
+set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache"
+
+rem === Fase 2: Meta 20+ FPS (sem RT primeiro; para Fase 3 troque VICTORY_BVH_BUILDER=1 e VICTORY_PORT_RT=1) ===
+set "VICTORY_BVH_BUILDER="
+set "VICTORY_PORT_RT=0"
+set "VICTORY_AMBIENT=1.1"
+set "VICTORY_AMBIENT_SETTLE=250,3"
+
+rem === Guardrails 16 GB RAM + 12 GB VRAM (RTX 3060) ===
+set "VICTORY_WINDOW_BUDGET_MB=1024"
+set "VICTORY_CARD_WINDOWS_MB=2048"
+set "VICTORY_CARD_BUFFERS_MB=1024"
+rem VICTORY_TEXTURE_MAX e VICTORY_COMPILER_GUARD ja vem ativos por padrao (1024 -> 512 @92% -> 256 @97%)
+
+rem === Base de performance avatarmanz + Renderer Ports 1, 2, 6 e 7 (Port 5 CBV desligado: NVIDIA 1M heap) ===
+set "VICTORY_TEXTURE_NO_WAIT=1"
+set "VICTORY_RELAY=2"
+set "VICTORY_WIDE_BACK=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_INDIRECT_WINDOW=1"
+set "VICTORY_RELAY_COPY=1"
+set "VICTORY_CARD_STEPS=2"
+set "VICTORY_INDIRECT_BATCH=2"
+set "VICTORY_MAP_THREADS=1"
+set "VICTORY_TITLE_PRIORITIES=0"
+set "VICTORY_CARD_AWAKE=1"
+set "VICTORY_SHOW_AFTER=1"
+set "VICTORY_THIN=1"
+set "VICTORY_THIN_THREADS=6"
+set "VICTORY_JOIN_PARTS=8"
+set "VICTORY_UPLOAD_AHEAD=1"
+
+set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_PORT_DESCRIPTORS=1"
+set "VICTORY_PORT_GUARD=1"
+set "VICTORY_PORT_JOURNAL=1"
+set "VICTORY_INPLACE_PROBE=1"
+
+rem === HUD e Log ===
+set "VICTORY_PANEL=1"
+set "VICTORY_LOG=warn,victory_gpu::host=info,victory_gpu::port=info,victory_gpu::inplace=info"
+
+if not "%~1"=="" (echo Este iniciador nao aceita argumentos. & pause & exit /b 2)
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (echo Jogo nao encontrado. Edite VICTORY_GAME_DIR no iniciador. & pause & exit /b 1)
+if not exist "%~dp0target\release\victory.exe" (echo Compile o programa primeiro. & pause & exit /b 1)
+for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss-fff"') do set "STAMP=%%t"
+if not defined STAMP (echo Nao foi possivel gerar o nome do log. & pause & exit /b 1)
+set "P1_LOG_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\logs"
+if not exist "%P1_LOG_DIR%" mkdir "%P1_LOG_DIR%"
+if not exist "%P1_LOG_DIR%" (echo Falha ao criar pasta de logs. & pause & exit /b 1)
+if exist "%VICTORY_DATA_DIR%\7952987A\saves" (
+  robocopy "%VICTORY_DATA_DIR%\7952987A\saves" "%LOCALAPPDATA%\P1nkman-Coolfox\backup-saves\%STAMP%" /E /NFL /NDL /NJH /NJS /NP >nul
+  if errorlevel 8 (echo Falha no backup dos saves. & pause & exit /b 1)
+)
+set "P1_LOG=%P1_LOG_DIR%\p1nkman-%STAMP%.log"
+echo P1nkman meu-pc-v2 (Ports 1/2/6/7 + guardrails RTX 3060 12GB / 16GB RAM). Log: %P1_LOG%
+pushd "%~dp0"
+"%~dp0target\release\victory.exe" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute > "%P1_LOG%" 2>&1
+set "P1_CODE=%ERRORLEVEL%"
+popd
+echo Encerrado com codigo %P1_CODE%. Log: %P1_LOG%
+pause
+exit /b %P1_CODE%
