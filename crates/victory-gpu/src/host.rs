@@ -4683,12 +4683,21 @@ impl Host {
                         list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                         let mut ahead_barriers = Vec::new();
                         let mut ahead_seen = Vec::new();
+                        let (mut last_srv, mut last_uav) = (0u64, 0u64);
                         for r in ahead.iter().filter(|r| r.compared) {
                             let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
-                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            let srv = r.shadow.buffer.GetGPUVirtualAddress();
+                            let uav = before.GetGPUVirtualAddress();
+                            if srv != last_srv {
+                                list.SetComputeRootShaderResourceView(1, srv);
+                                last_srv = srv;
+                            }
+                            if uav != last_uav {
+                                list.SetComputeRootUnorderedAccessView(2, uav);
+                                last_uav = uav;
+                            }
                             card_pass(list, &r.span, size as u32, r.at, 2);
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                             let raw = r.shadow.buffer.as_raw();
@@ -4906,12 +4915,21 @@ impl Host {
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     // (Not the pieces compared ahead of the sends.)
+                    let (mut last_srv, mut last_uav) = (0u64, 0u64);
                     for r in plan.ranges.iter().filter(|r| r.compared && !r.ahead) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let srv = r.shadow.buffer.GetGPUVirtualAddress();
+                        let uav = before.GetGPUVirtualAddress();
+                        if srv != last_srv {
+                            list.SetComputeRootShaderResourceView(1, srv);
+                            last_srv = srv;
+                        }
+                        if uav != last_uav {
+                            list.SetComputeRootUnorderedAccessView(2, uav);
+                            last_uav = uav;
+                        }
                         // (What is only looked at keeps its hashes: what
                         // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
@@ -5177,8 +5195,21 @@ impl Host {
             (|| -> windows::core::Result<u64> {
                 allocator.Reset()?;
                 list.Reset(&allocator, None)?;
-                for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
-                    list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
+                let copy_src = check.as_ref().map_or(&pieces, |c| &c.copies);
+                // Coalesce contiguous CopyBufferRegion commands on the same shadow buffer.
+                let mut ci = 0;
+                while ci < copy_src.len() {
+                    let (ref shadow, lo, mut hi, at) = copy_src[ci];
+                    ci += 1;
+                    while ci < copy_src.len()
+                        && std::sync::Arc::ptr_eq(&copy_src[ci].0, shadow)
+                        && copy_src[ci].1 == hi
+                        && copy_src[ci].3 == at + (hi - lo) as u64
+                    {
+                        hi = copy_src[ci].2;
+                        ci += 1;
+                    }
+                    list.CopyBufferRegion(&buffer, at, &shadow.buffer, lo as u64, (hi - lo) as u64);
                 }
                 list.Close()?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
@@ -5187,10 +5218,12 @@ impl Host {
                     queue.ExecuteCommandLists(&lists);
                     queue.Signal(&fence, sent)?;
                     meanwhile();
-                    fence.SetEventOnCompletion(sent, event)?;
-                    #[cfg(feature = "diagnostics")]
-                    let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    if fence.GetCompletedValue() < sent {
+                        fence.SetEventOnCompletion(sent, event)?;
+                        #[cfg(feature = "diagnostics")]
+                        let _card = crate::timeline::card_wait(None);
+                        WaitForSingleObject(event, INFINITE);
+                    }
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -7879,12 +7912,35 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         let mut textures: Vec<crate::texture::PreludeUpload> = Vec::new();
-        for (i, step) in self.deferred().copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+        let deferred = self.deferred();
+        let steps = &deferred.copies;
+        let join_on = join_copies();
+        let mut i = 0;
+        while i < steps.len() {
+            let step = &steps[i];
+            let step_idx = i;
+            i += 1;
+            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(step_idx) {
                 continue;
             }
             let (started, copied) = match step {
-                &Step::Copy(dst, src, len) => {
+                &Step::Copy(dst, src, mut len) => {
+                    if join_on {
+                        while i < steps.len() {
+                            if matches!(steps[i], Step::Copy(..) | Step::Fill(..)) && taken(i) {
+                                i += 1;
+                                continue;
+                            }
+                            if let Step::Copy(nd, ns, nl) = steps[i]
+                                && continues((dst, src, len), (nd, ns, nl))
+                            {
+                                len += nl;
+                                i += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                    }
                     let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
@@ -9128,10 +9184,15 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
-    let since = crate::watch::changes();
     // (A title destination that is away only while the runtime changes a
-    // mapping beside it is written when that is done.)
-    let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
+    // mapping beside it is written when that is done; skip the atomic load on
+    // host-bound copies.)
+    let whole = if title_dst {
+        let since = crate::watch::changes();
+        read(src, dst, len) || crate::watch::again_after_change(since, || read(src, dst, len))
+    } else {
+        read(src, dst, len)
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {

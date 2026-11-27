@@ -189,6 +189,27 @@ impl Notes {
         }
     }
 
+    /// Like [`each`], but without ordering across shards: avoids allocating
+    /// and sorting a `Vec` on multi-shard ranges and short-circuits on the
+    /// first page where `pred` returns `false`.
+    fn all_unordered(&self, first: usize, last: usize, mut pred: impl FnMut(usize, u64) -> bool) -> bool {
+        match pieces(first, last) {
+            Some(pieces) => pieces.into_iter().all(|(from, to)| {
+                let s = self.read(shard_of(from));
+                s.written.range(from..to).all(|(&p, &w)| pred(p, w))
+            }),
+            None => {
+                for shard in 0..SHARDS {
+                    let s = self.read(shard);
+                    if !s.written.range(first..last).all(|(&p, &w)| pred(p, w)) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+
     /// The notes of pages `[first, last)` in page order. A part at a time.
     fn range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
         let mut out = Vec::new();
@@ -1401,7 +1422,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         return false;
     };
     (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+        && j.notes.all_unordered(first, last, |page, write| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
