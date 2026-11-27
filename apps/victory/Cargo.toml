@@ -20,6 +20,7 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 tracing.workspace = true
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile.workspace = true

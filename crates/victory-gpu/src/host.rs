@@ -4541,8 +4541,8 @@ impl Host {
         // its bytes from before, whole.
         let mut whole: Vec<Arc<crate::shadow::Shadow>> = Vec::new();
         for shadow in declared.iter().map(|d| &d.0).chain(looked.iter().map(|l| &l.0)) {
-            if shadow.card_make_before(|size| {
-                let before = self.uav_buffer(crate::shadow::card_hash_bytes(size))?;
+            if shadow.card_make_before(|alloc_bytes| {
+                let before = self.uav_buffer(alloc_bytes)?;
                 name(&before, || "title buffer on the card, hashes of its pieces".into());
                 Some(before)
             }) {
@@ -4646,42 +4646,7 @@ impl Host {
             }
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
-        // The pieces of `ahead` are compared, storing their hashes, by a list
-        // of ours put on the queue now: behind the submissions before, ahead
-        // of this one's sends (the queue's order is held).
-        if ahead.iter().any(|r| r.compared) {
-            let Some(pre) = work.check.pop().or_else(|| self.make_prelude()) else {
-                fail(format_args!("no host list to compare pieces of host copies in the card's memory ahead of their sends"));
-            };
-            let (allocator, list) = &pre;
-            // SAFETY: the list's last run finished; live buffers (the ranges
-            // hold the copies); the compare's own root signature.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    allocator.Reset()?;
-                    list.Reset(allocator, None)?;
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in ahead.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
-                        };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        card_pass(list, &r.span, size as u32, r.at, 2);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })()
-            };
-            if let Err(e) = recorded {
-                fail(format_args!("the compare of host copies in the card's memory ahead of their sends could not be sent ({e})"));
-            }
-            used.push((true, pre));
-        }
+        let has_ahead = ahead.iter().any(|r| r.compared);
         let mut looks = None;
         let mut up = None;
         // The bytes as they are now, whatever later submissions put there.
@@ -4701,6 +4666,43 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
+                    // Record `ahead` compares at the start of `sync` instead of
+                    // a separate command list + `ExecuteCommandLists` submission.
+                    if has_ahead {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        let mut ahead_barriers = Vec::new();
+                        let mut ahead_seen = Vec::new();
+                        for r in ahead.iter().filter(|r| r.compared) {
+                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            card_pass(list, &r.span, size as u32, r.at, 2);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                            let raw = r.shadow.buffer.as_raw();
+                            if !ahead_seen.contains(&raw) {
+                                ahead_seen.push(raw);
+                                ahead_barriers.push(transition(
+                                    &r.shadow.buffer,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                    D3D12_RESOURCE_STATE_COMMON,
+                                ));
+                            }
+                        }
+                        ahead_barriers.push(D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        });
+                        list.ResourceBarrier(&ahead_barriers);
+                    }
                     if upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }

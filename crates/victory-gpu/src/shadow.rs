@@ -394,6 +394,53 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
     (size / PIECE as u64 + 2) * 16
 }
 
+/// Power-of-2 allocation size (`>= 64 KiB`, matching D3D12 committed resource
+/// alignment) for a card copy's `before` hash UAV buffer so dropped buffers
+/// are immediately reusable across almost all copy sizes without hitting
+/// `CreateCommittedResource` on `victory-submit`.
+fn card_hash_alloc_bytes(size: u64) -> u64 {
+    card_hash_bytes(size).max(64 << 10).next_power_of_two()
+}
+
+struct BeforeSpares {
+    buckets: std::collections::HashMap<u64, Vec<ID3D12Resource>>,
+    count: usize,
+    bytes: u64,
+}
+
+static BEFORE_SPARES: Mutex<Option<BeforeSpares>> = Mutex::new(None);
+
+fn take_before_spare(alloc_size: u64) -> Option<ID3D12Resource> {
+    let mut guard = BEFORE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.as_mut()?;
+    let buf = pool.buckets.get_mut(&alloc_size)?.pop()?;
+    pool.count -= 1;
+    pool.bytes -= alloc_size;
+    Some(buf)
+}
+
+fn put_before_spare(alloc_size: u64, buf: ID3D12Resource) {
+    const MAX_SPARES: usize = 256;
+    const MAX_BYTES: u64 = 32 << 20;
+    let mut guard = BEFORE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.get_or_insert_with(|| BeforeSpares {
+        buckets: std::collections::HashMap::new(),
+        count: 0,
+        bytes: 0,
+    });
+    if crate::residency::critical_commit() {
+        pool.buckets.clear();
+        pool.count = 0;
+        pool.bytes = 0;
+        return;
+    }
+    if pool.count < MAX_SPARES && pool.bytes.saturating_add(alloc_size) <= MAX_BYTES {
+        pool.buckets.entry(alloc_size).or_default().push(buf);
+        pool.count += 1;
+        pool.bytes += alloc_size;
+    }
+}
+
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
@@ -1567,9 +1614,16 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS` overrides).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("VICTORY_WIDE_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4))
+            .clamp(1, 12)
+    })
 }
 
 fn workers() -> &'static Workers {
@@ -1619,18 +1673,21 @@ fn wide(jobs: Vec<Job>) {
     }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let done = Arc::new((
+        std::sync::atomic::AtomicUsize::new(jobs.len()),
+        Mutex::new(()),
+        std::sync::Condvar::new(),
+    ));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
         for job in jobs {
-            let left = left.clone();
+            let done = done.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
                 job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
+                if done.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    let _g = done.1.lock().unwrap_or_else(|e| e.into_inner());
+                    done.2.notify_all();
                 }
             }));
         }
@@ -1646,10 +1703,16 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
-    spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
+    if done.0.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    spin(|| done.0.load(Ordering::Acquire) == 0);
+    if done.0.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut g = done.1.lock().unwrap_or_else(|e| e.into_inner());
+    while done.0.load(Ordering::Acquire) > 0 {
+        g = done.2.wait(g).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -1660,22 +1723,33 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 }
 
 /// Calls `work` with every number under `n`, on the kept threads and on
-/// this one, the next number to whichever is free: for thousands of small
+/// this one, the next chunk to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    let chunk = if n >= 64 { (n / (threads * 4)).clamp(1, 32) } else { 1 };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let start = next.fetch_add(chunk, Ordering::Relaxed);
+                    if start >= n {
                         break;
                     }
-                    work(i);
+                    let end = (start + chunk).min(n);
+                    for i in start..end {
+                        work(i);
+                    }
                 }
             }) as Job
         })
@@ -2776,8 +2850,9 @@ impl Drop for Shadow {
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
-            if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
+            if let Some(before) = card.before.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
+                put_before_spare(card_hash_alloc_bytes(card.size), before);
             }
         }
     }
@@ -4631,7 +4706,8 @@ impl Shadow {
         if before.is_some() {
             return false;
         }
-        *before = make(card.size);
+        let alloc_size = card_hash_alloc_bytes(card.size);
+        *before = take_before_spare(alloc_size).or_else(|| make(alloc_size));
         if before.is_some() {
             CARD_BYTES[1].fetch_add(card_hash_bytes(card.size), Ordering::Relaxed);
         }
@@ -5798,15 +5874,11 @@ struct ExactSpare {
 unsafe impl Send for ExactSpare {}
 unsafe impl Sync for ExactSpare {}
 
-const EXACT_SHARDS: usize = 16;
+const EXACT_SHARDS: usize = 64;
 
 struct ExactShard {
     next_sweep: u64,
     map: std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>,
-    /// Idle buffers recycled by exact aligned byte size (`len.next_multiple_of(256)`).
-    spares: std::collections::HashMap<u64, Vec<ExactSpare>>,
-    spare_count: usize,
-    spare_bytes: u64,
 }
 
 impl ExactShard {
@@ -5814,19 +5886,72 @@ impl ExactShard {
         Self {
             next_sweep: 0,
             map: std::collections::HashMap::new(),
-            spares: std::collections::HashMap::new(),
-            spare_count: 0,
-            spare_bytes: 0,
         }
     }
+}
+
+struct ExactSpares {
+    buckets: std::collections::HashMap<u64, Vec<ExactSpare>>,
+    count: usize,
+    bytes: u64,
+}
+
+static EXACT_SPARES: Mutex<Option<ExactSpares>> = Mutex::new(None);
+
+fn take_exact_spare(alloc_size: u64) -> Option<ExactSpare> {
+    let mut guard = EXACT_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+    let pool = guard.as_mut()?;
+    let spare = pool.buckets.get_mut(&alloc_size)?.pop()?;
+    pool.count -= 1;
+    pool.bytes -= alloc_size;
+    Some(spare)
+}
+
+fn put_exact_spares(items: Vec<(u64, ExactSpare)>) {
+    const MAX_SPARES: usize = 1024;
+    const MAX_SPARE_BYTES: u64 = 64 << 20;
+    const MAX_POOLED_SIZE: u64 = 4 << 20;
+    let mut dropped: Vec<ExactSpare> = Vec::new();
+    {
+        let mut guard = EXACT_SPARES.lock().unwrap_or_else(|e| e.into_inner());
+        let pool = guard.get_or_insert_with(|| ExactSpares {
+            buckets: std::collections::HashMap::new(),
+            count: 0,
+            bytes: 0,
+        });
+        if crate::residency::critical_commit() {
+            for (_, mut v) in pool.buckets.drain() {
+                dropped.append(&mut v);
+            }
+            pool.count = 0;
+            pool.bytes = 0;
+            for (_, s) in items {
+                dropped.push(s);
+            }
+        } else {
+            for (cap, spare) in items {
+                if cap <= MAX_POOLED_SIZE
+                    && pool.count < MAX_SPARES
+                    && pool.bytes.saturating_add(cap) <= MAX_SPARE_BYTES
+                {
+                    pool.buckets.entry(cap).or_default().push(spare);
+                    pool.count += 1;
+                    pool.bytes += cap;
+                } else {
+                    dropped.push(spare);
+                }
+            }
+        }
+    }
+    drop(dropped);
 }
 
 /// Global logical tick for [`exact`] recency across shards.
 static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
 
-/// Copies of single buffer views' own bytes ([`exact`]), sharded 16-way with
-/// `RwLock` so parallel worker threads hit the cache with zero write-lock
-/// contention; plus per-shard recycled idle buffers.
+/// Copies of single buffer views' own bytes ([`exact`]), sharded 64-way with
+/// `RwLock` so parallel worker threads hit the cache with minimal contention;
+/// evicted buffers go to a shared global power-of-2 pool (`EXACT_SPARES`).
 static EXACT: std::sync::LazyLock<[RwLock<ExactShard>; EXACT_SHARDS]> =
     std::sync::LazyLock::new(|| std::array::from_fn(|_| RwLock::new(ExactShard::new())));
 
@@ -5858,16 +5983,10 @@ static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `CreateCommittedResource` calls per second.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     /// Per-shard copies kept before idle ones are swept, and recency window.
-    const MANY_PER_SHARD: usize = 32;
+    const MANY_PER_SHARD: usize = 16;
     const LATELY: u64 = 1024;
     /// Amortize eviction scans so thousands of live entries never cause O(N^2) stalls.
     const SWEEP_EVERY: u64 = 4096;
-    /// Per-shard bounds for the recycled buffer pool (1024 total spares, 64 MiB total max;
-    /// cleared immediately under `critical_commit()`). Power-of-2 buckets (`>= 4 KiB`)
-    /// match D3D12's internal 64 KiB resource alignment and maximize reuse across view sizes.
-    const MAX_SPARES_PER_SHARD: usize = 64;
-    const MAX_SPARE_BYTES_PER_SHARD: u64 = 4 << 20;
-    const MAX_POOLED_SIZE: u64 = 1 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
@@ -5889,54 +6008,47 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             return Some(shadow.clone());
         }
     }
-    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
-    if let Some((shadow, used)) = guard.map.get(&(address, len)) {
-        used.store(now, Ordering::Relaxed);
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
-        return Some(shadow.clone());
-    }
-    if guard.map.len() >= MANY_PER_SHARD && now >= guard.next_sweep {
-        guard.next_sweep = now + SWEEP_EVERY;
-        if crate::residency::critical_commit() {
-            guard.spares.clear();
-            guard.spare_count = 0;
-            guard.spare_bytes = 0;
+    let mut to_recycle: Vec<(u64, ExactSpare)> = Vec::new();
+    let mut to_drop: Vec<Arc<Shadow>> = Vec::new();
+    {
+        let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((shadow, used)) = guard.map.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
+            shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+            return Some(shadow.clone());
         }
-        // Evict entries held by the map alone (no list), whose buffer is held
-        // by the copy alone (no slot shows it), and not asked for lately.
-        let mut evicted = Vec::new();
-        for (&key, (shadow, used)) in &guard.map {
-            if used.load(Ordering::Relaxed) + LATELY <= now
-                && Arc::strong_count(shadow) == 1
-                && crate::host::references(&shadow.buffer) == 1
-            {
-                evicted.push(key);
-            }
-        }
-        for key in evicted {
-            if let Some((shadow, _)) = guard.map.remove(&key) {
-                let cap = shadow.len.next_power_of_two().max(4096);
-                if cap <= MAX_POOLED_SIZE
-                    && guard.spare_count < MAX_SPARES_PER_SHARD
-                    && guard.spare_bytes.saturating_add(cap) <= MAX_SPARE_BYTES_PER_SHARD
+        if guard.map.len() >= MANY_PER_SHARD && now >= guard.next_sweep {
+            guard.next_sweep = now + SWEEP_EVERY;
+            let mut evicted = Vec::new();
+            for (&key, (shadow, used)) in &guard.map {
+                if used.load(Ordering::Relaxed) + LATELY <= now
+                    && Arc::strong_count(shadow) == 1
+                    && crate::host::references(&shadow.buffer) == 1
                 {
-                    let spare = ExactSpare {
-                        buffer: shadow.buffer.clone(),
-                        data: shadow.data,
-                        gpu: shadow.gpu,
-                    };
-                    drop(shadow);
-                    guard.spares.entry(cap).or_default().push(spare);
-                    guard.spare_count += 1;
-                    guard.spare_bytes += cap;
+                    evicted.push(key);
+                }
+            }
+            for key in evicted {
+                if let Some((shadow, _)) = guard.map.remove(&key) {
+                    let cap = shadow.len.next_power_of_two().max(4096);
+                    to_recycle.push((
+                        cap,
+                        ExactSpare {
+                            buffer: shadow.buffer.clone(),
+                            data: shadow.data,
+                            gpu: shadow.gpu,
+                        },
+                    ));
+                    to_drop.push(shadow);
                 }
             }
         }
     }
-    let recycled = guard.spares.get_mut(&alloc_size).and_then(|v| v.pop());
-    let (buffer, data, gpu) = if let Some(spare) = recycled {
-        guard.spare_count -= 1;
-        guard.spare_bytes -= alloc_size;
+    drop(to_drop);
+    if !to_recycle.is_empty() {
+        put_exact_spares(to_recycle);
+    }
+    let (buffer, data, gpu) = if let Some(spare) = take_exact_spare(alloc_size) {
         EXACT_STATS[2].fetch_add(1, Ordering::Relaxed);
         (spare.buffer, spare.data, spare.gpu)
     } else {
@@ -5948,6 +6060,15 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         (buffer, data, gpu)
     };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
+    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some((existing, used)) = guard.map.get(&(address, len)) {
+        used.store(now, Ordering::Relaxed);
+        existing.used.store(crate::host::moment(), Ordering::Relaxed);
+        let res = existing.clone();
+        drop(guard);
+        put_exact_spares(vec![(alloc_size, ExactSpare { buffer, data, gpu })]);
+        return Some(res);
+    }
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
     guard.map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
     Some(shadow)
@@ -5964,12 +6085,16 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let (mut kept, mut spares) = (0usize, 0usize);
+    let mut kept = 0usize;
     for shard in EXACT.iter() {
         let guard = shard.read().unwrap_or_else(|e| e.into_inner());
         kept += guard.map.len();
-        spares += guard.spare_count;
     }
+    let spares = EXACT_SPARES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |p| p.count);
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} made + {:.1} reused per frame, {kept} kept ({spares} spares)",
