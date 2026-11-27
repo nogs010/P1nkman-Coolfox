@@ -53,6 +53,8 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Lock-free mirror of `!pending.is_empty()` for SRV / read-only fast paths.
+    has_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -3203,6 +3205,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            has_pending: Default::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3281,6 +3284,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3305,6 +3309,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.has_pending.store(true, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3594,6 +3599,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3651,13 +3657,14 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.has_pending.load(Ordering::Acquire)
     }
 
     /// Whether one of those submissions may be writing in title memory
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
-        self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4011,7 +4018,9 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.has_pending.load(Ordering::Acquire)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4973,6 +4982,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.has_pending.store(true, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5643,23 +5653,25 @@ struct ExactSpare {
     data: *mut u8,
     gpu: u64,
 }
-// SAFETY: same ownership invariants as `Shadow` (`ID3D12Resource` + mapped pointer).
+// SAFETY: same ownership invariants as `Shadow` (`ID3D12Resource` + mapped pointer);
+// spares are only accessed under `RwLock::write`.
 unsafe impl Send for ExactSpare {}
+unsafe impl Sync for ExactSpare {}
 
-struct ExactPool {
-    tick: u64,
+const EXACT_SHARDS: usize = 16;
+
+struct ExactShard {
     next_sweep: u64,
-    map: std::collections::HashMap<(u64, u64), (Arc<Shadow>, u64)>,
+    map: std::collections::HashMap<(u64, u64), (Arc<Shadow>, AtomicU64)>,
     /// Idle buffers recycled by exact aligned byte size (`len.next_multiple_of(256)`).
     spares: std::collections::HashMap<u64, Vec<ExactSpare>>,
     spare_count: usize,
     spare_bytes: u64,
 }
 
-impl ExactPool {
+impl ExactShard {
     fn new() -> Self {
         Self {
-            tick: 0,
             next_sweep: 0,
             map: std::collections::HashMap::new(),
             spares: std::collections::HashMap::new(),
@@ -5669,9 +5681,19 @@ impl ExactPool {
     }
 }
 
-/// Copies of single buffer views' own bytes ([`exact`]), by (start,
-/// bytes), each with the asking that last took it; and recycled idle buffers.
-static EXACT: std::sync::LazyLock<Mutex<ExactPool>> = std::sync::LazyLock::new(|| Mutex::new(ExactPool::new()));
+/// Global logical tick for [`exact`] recency across shards.
+static EXACT_TICK: AtomicU64 = AtomicU64::new(0);
+
+/// Copies of single buffer views' own bytes ([`exact`]), sharded 16-way with
+/// `RwLock` so parallel worker threads hit the cache with zero write-lock
+/// contention; plus per-shard recycled idle buffers.
+static EXACT: std::sync::LazyLock<[RwLock<ExactShard>; EXACT_SHARDS]> =
+    std::sync::LazyLock::new(|| std::array::from_fn(|_| RwLock::new(ExactShard::new())));
+
+#[inline]
+fn exact_shard(address: u64, len: u64) -> usize {
+    (((address >> 4) ^ (len >> 8).wrapping_mul(0x9e37_79b9)) as usize) & (EXACT_SHARDS - 1)
+}
 
 /// Since the last frame line: askings for such copies, copies made, and buffers reused.
 static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
@@ -5695,15 +5717,14 @@ static EXACT_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// so hosts without raw twins (NVIDIA 1M heap) do not issue hundreds of
 /// `CreateCommittedResource` calls per second.
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    /// Copies kept before the idle ones are looked for, and the askings an
-    /// idle one stays for.
-    const MANY: usize = 256;
-    const LATELY: u64 = 512;
+    /// Per-shard copies kept before idle ones are swept, and recency window.
+    const MANY_PER_SHARD: usize = 32;
+    const LATELY: u64 = 1024;
     /// Amortize eviction scans so thousands of live entries never cause O(N^2) stalls.
-    const SWEEP_EVERY: u64 = 2048;
-    /// Bounds for the recycled buffer pool (reusing buffers avoids WDDM commit churn).
-    const MAX_SPARES: usize = 512;
-    const MAX_SPARE_BYTES: u64 = 12 << 20;
+    const SWEEP_EVERY: u64 = 4096;
+    /// Per-shard bounds for the recycled buffer pool (512 total spares, 12 MiB total).
+    const MAX_SPARES_PER_SHARD: usize = 32;
+    const MAX_SPARE_BYTES_PER_SHARD: u64 = 768 << 10;
     const MAX_POOLED_SIZE: u64 = 1 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
@@ -5712,15 +5733,27 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     }
     let alloc_size = len.next_multiple_of(256);
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
-    let mut guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    guard.tick += 1;
-    let now = guard.tick;
-    if let Some((shadow, used)) = guard.map.get_mut(&(address, len)) {
-        *used = now;
+    let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
+    let shard = &EXACT[exact_shard(address, len)];
+    // Fast path: shared read lock (zero contention across parallel slot workers).
+    {
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        if let Some((shadow, used)) = guard.map.get(&(address, len)) {
+            used.store(now, Ordering::Relaxed);
+            let m = crate::host::moment();
+            if shadow.used.load(Ordering::Relaxed) != m {
+                shadow.used.store(m, Ordering::Relaxed);
+            }
+            return Some(shadow.clone());
+        }
+    }
+    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+    if let Some((shadow, used)) = guard.map.get(&(address, len)) {
+        used.store(now, Ordering::Relaxed);
         shadow.used.store(crate::host::moment(), Ordering::Relaxed);
         return Some(shadow.clone());
     }
-    if guard.map.len() >= MANY && now >= guard.next_sweep {
+    if guard.map.len() >= MANY_PER_SHARD && now >= guard.next_sweep {
         guard.next_sweep = now + SWEEP_EVERY;
         if crate::residency::critical_commit() {
             guard.spares.clear();
@@ -5731,7 +5764,10 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         // by the copy alone (no slot shows it), and not asked for lately.
         let mut evicted = Vec::new();
         for (&key, (shadow, used)) in &guard.map {
-            if *used + LATELY <= now && Arc::strong_count(shadow) == 1 && crate::host::references(&shadow.buffer) == 1 {
+            if used.load(Ordering::Relaxed) + LATELY <= now
+                && Arc::strong_count(shadow) == 1
+                && crate::host::references(&shadow.buffer) == 1
+            {
                 evicted.push(key);
             }
         }
@@ -5739,8 +5775,8 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             if let Some((shadow, _)) = guard.map.remove(&key) {
                 let cap = shadow.len.next_multiple_of(256);
                 if cap <= MAX_POOLED_SIZE
-                    && guard.spare_count < MAX_SPARES
-                    && guard.spare_bytes.saturating_add(cap) <= MAX_SPARE_BYTES
+                    && guard.spare_count < MAX_SPARES_PER_SHARD
+                    && guard.spare_bytes.saturating_add(cap) <= MAX_SPARE_BYTES_PER_SHARD
                 {
                     let spare = ExactSpare {
                         buffer: shadow.buffer.clone(),
@@ -5771,7 +5807,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     };
     crate::host::name(&buffer, || format!("title view {address:#x}+{len:#x}"));
     let shadow = Arc::new(Shadow::new(buffer, data, gpu, address, len));
-    guard.map.insert((address, len), (shadow.clone(), now));
+    guard.map.insert((address, len), (shadow.clone(), AtomicU64::new(now)));
     Some(shadow)
 }
 
@@ -5786,10 +5822,12 @@ pub(crate) fn exact_line(frames: f64) {
     if asked == 0 {
         return;
     }
-    let guard = EXACT.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = guard.map.len();
-    let spares = guard.spare_count;
-    drop(guard);
+    let (mut kept, mut spares) = (0usize, 0usize);
+    for shard in EXACT.iter() {
+        let guard = shard.read().unwrap_or_else(|e| e.into_inner());
+        kept += guard.map.len();
+        spares += guard.spare_count;
+    }
     tracing::info!(
         "buffer views off their copy's elements (they were refused and read zeros; VICTORY_VIEW_BYTES=0 refuses them again): \
          {:.1} asked for per frame, {:.1} made + {:.1} reused per frame, {kept} kept ({spares} spares)",
