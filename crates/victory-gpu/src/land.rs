@@ -254,6 +254,7 @@ impl Pool {
     }
 
     fn help(&self) {
+        let mut priority = crate::cores::Priority::new();
         let mut seen_epoch = 0u64;
         let mut state = self.state();
         loop {
@@ -268,6 +269,7 @@ impl Pool {
             }
             state.running += 1;
             drop(state);
+            priority.keep();
             let mut panicked = false;
             loop {
                 if self.next.load(Ordering::Relaxed) >= count {
