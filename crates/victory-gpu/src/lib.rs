@@ -33,7 +33,7 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
-mod cores;
+pub mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
@@ -112,10 +112,14 @@ mod upload;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
+mod wc;
+#[cfg(windows)]
 mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+#[cfg(windows)]
+pub use wc::title_memory_protection;
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

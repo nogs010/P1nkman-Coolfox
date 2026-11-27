@@ -1422,14 +1422,27 @@ fn view_elements(view: &View) -> Option<(u32, bool, u32)> {
 /// an untyped structured view also needs that copy to be 16-byte aligned.
 /// A typed view of 12-byte elements also needs its own copy when its start
 /// is a multiple of 16 but not a multiple of 12.
+/// Where in its host copy a buffer view may start: on its element, and a
+/// raw view on 16 bytes. The host refuses a raw view whose first byte is
+/// not 16-byte aligned in its buffer (`DXGI_ERROR_INVALID_CALL`), where
+/// the console takes any dword.
+fn copy_alignment(element: u64, raw: bool) -> u64 {
+    if raw {
+        element.max(u64::from(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT))
+    } else {
+        element
+    }
+}
+
 fn off_elements(offset: u64, stride: u32, raw: bool, element: u64, has_raw_twins: bool) -> bool {
     let needs_raw = stride > 0 && stride.is_multiple_of(4) && !has_raw_twins;
+    let align = copy_alignment(element, raw || needs_raw);
     if raw || needs_raw {
-        !offset.is_multiple_of(16)
+        !offset.is_multiple_of(align)
     } else if stride > 0 {
         !offset.is_multiple_of(16) && !offset.is_multiple_of(u64::from(stride))
     } else {
-        element > 0 && !offset.is_multiple_of(element)
+        align > 0 && !offset.is_multiple_of(align)
     }
 }
 
@@ -4256,6 +4269,34 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// Whether the host can store to a typed unordered access view in `format`.
+fn typed_store(format: u32) -> bool {
+    static SEEN: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, ok)) = seen.iter().find(|&&(f, _)| f == format) {
+        return ok;
+    }
+    let Some(host) = host() else {
+        return false;
+    };
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT {
+        Format: DXGI_FORMAT(format as i32),
+        ..Default::default()
+    };
+    // SAFETY: plain feature query on a live device.
+    let ok = unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            (&raw mut support).cast(),
+            size_of_val(&support) as u32,
+        )
+    }
+    .is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0;
+    seen.push((format, ok));
+    ok
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -4289,6 +4330,14 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         format.0 = linear as i32;
     }
     let view = format.as_ref().map_or(0, |f| f.0 as u32);
+    // A typed unordered view in a format the host cannot store to (such as
+    // B5G5R5A1_UNORM on some drivers) removes the device when made: keep the
+    // slot null instead. Check the format the view is actually made in.
+    let made_format = if view == 0 || !typeless { own } else { view };
+    if unordered && !(view == 0 && typeless) && !typed_store(made_format) {
+        once!(view = made_format, own, "an unordered view in a format the host cannot store");
+        return false;
+    }
     if view == 0 {
         return !typeless;
     }

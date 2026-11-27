@@ -248,6 +248,70 @@ pub(crate) fn keep_many_on_fast_cores(what: &str) {
     ask(what, 3);
 }
 
+fn cached_sets() -> &'static [(u32, u8, u8)] {
+    static SETS: std::sync::OnceLock<Vec<(u32, u8, u8)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(cpu_sets)
+}
+
+fn core_layout_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CORE_LAYOUT").is_none_or(|v| v != "0"))
+}
+
+/// Steers continuous background work onto auxiliary/efficiency cores so it
+/// does not preempt primary title or submission threads.
+pub fn keep_background_on_aux_cores(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadSelectedCpuSets};
+    if !core_layout_on() {
+        return;
+    }
+    let sets = cached_sets();
+    if sets.len() < 4 || sets.len() > 16 {
+        return;
+    }
+    let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
+    let slow: Vec<u32> = sets.iter().filter(|c| c.1 < best).map(|c| c.0).collect();
+    let chosen: Vec<u32> = if !slow.is_empty() {
+        slow
+    } else {
+        let n = sets.len();
+        let bg = (n / 3).clamp(1, 4);
+        sets[n - bg..n].iter().map(|c| c.0).collect()
+    };
+    if chosen.is_empty() {
+        return;
+    }
+    // SAFETY: our own thread and a list of the system's own set ids.
+    let ok = unsafe { SetThreadSelectedCpuSets(GetCurrentThread(), chosen.as_ptr(), chosen.len() as u32) };
+    if ok != 0 {
+        tracing::info!(what, chosen = chosen.len(), of = sets.len(), "background thread steered to aux cores");
+    }
+}
+
+/// Lowers the calling background thread to `THREAD_PRIORITY_BELOW_NORMAL` and
+/// steers it onto auxiliary cores.
+pub fn keep_background_thread(what: &str) {
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL};
+    // SAFETY: plain priority adjustment on our own helper thread.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    }
+    keep_background_on_aux_cores(what);
+}
+
+/// Applies a soft CPU-set preference for `thread` onto logical processor
+/// `logical_core`.
+pub fn prefer_core_for_thread(thread: *mut std::ffi::c_void, logical_core: usize) -> bool {
+    use windows_sys::Win32::System::Threading::SetThreadSelectedCpuSets;
+    let sets = cached_sets();
+    if sets.is_empty() {
+        return false;
+    }
+    let id = sets[logical_core % sets.len()].0;
+    // SAFETY: caller passes a valid Win32 thread handle; `id` is a system CPU-set id.
+    unsafe { SetThreadSelectedCpuSets(thread, &id, 1) != 0 }
+}
+
 fn ask(what: &str, from: u32) {
     use windows_sys::Win32::System::Threading::{
         GetCurrentThreadId, OpenThread, THREAD_SET_LIMITED_INFORMATION,

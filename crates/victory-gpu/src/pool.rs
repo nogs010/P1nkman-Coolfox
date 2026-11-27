@@ -41,17 +41,15 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
-pub(crate) fn room(memory: Option<[u64; 4]>) {
-    if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+pub(crate) fn room(memory: Option<[u64; 4]>, host_pressure: bool) {
+    let residency = crate::residency::on();
+    let keep_textures = crate::host::keep_freed() && !(residency && host_pressure);
+    let policy = crate::residency::vram_policy();
+    let limit = spares_for(memory, keep_textures, policy.pool_reclaim_percent, policy.pool_spare_kept);
+    SPARES.store(limit, Ordering::Relaxed);
+    if !residency && !host_pressure {
         return;
     }
-    // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
-    // spares while the system is short of memory, and idle blocks let go now,
-    // not at the pool's next allocation.)
-    let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
-    SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
@@ -59,7 +57,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
-        } else if pressure {
+        } else if host_pressure {
             1
         } else {
             limit
@@ -68,11 +66,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
-fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+fn spares_for(memory: Option<[u64; 4]>, keep: bool, reclaim_pct: u64, spare_kept: usize) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * u128::from(reclaim_pct) => {
+            spare_kept.min(SPARE_KEPT)
+        }
         _ => SPARE,
     }
+}
+
+#[cfg(test)]
+fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
+    spares_for(memory, keep, 85, SPARE_KEPT)
 }
 
 /// Milliseconds until a piece given back is used again. (It was three

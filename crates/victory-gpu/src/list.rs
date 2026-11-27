@@ -249,10 +249,40 @@ fn pools() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Drains all idle host lists (and their command allocators) to reclaim
+/// NON_LOCAL / commit memory under `E_OUTOFMEMORY` or emergency pressure.
+#[cfg(windows)]
+pub(crate) fn drain_idle() -> usize {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        idle.1 = 0;
+        std::mem::take(&mut idle.0)
+    };
+    let n = gone.len();
+    drop(gone);
+    n
+}
+
+#[cfg(windows)]
+fn trim_idle(keep: usize) {
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let keep = idle.0.len().min(keep);
+        let gone = idle.0.split_off(keep);
+        let freed: u64 = gone.iter().map(|Idle(_, b)| *b).sum();
+        idle.1 = idle.1.saturating_sub(freed);
+        gone
+    };
+    drop(gone);
+}
+
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
+    if crate::host::emergency_pressure() {
+        trim_idle(8);
+    }
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
@@ -263,7 +293,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        None => crate::host::host().and_then(|h| {
+            h.maybe_emergency_reclaim("fresh_list");
+            h.new_list().ok()
+        }),
     }
 }
 
@@ -276,11 +309,19 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let limit = if crate::host::emergency_pressure() {
+        IDLE_MOST.0.min(8)
+    } else {
+        IDLE_MOST.0
+    };
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
         drop(_uploads);
-        if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !ran.contains(&i)
+            || host.should_retire()
+            || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= limit
+        {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -288,7 +329,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+        if idle.0.len() < limit && idle.1 + bytes <= IDLE_MOST.1 {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -1374,7 +1415,9 @@ extern "system" fn clear_rtv(
             unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
         });
         const RENDER_TARGET: u32 = 0x4;
-        let rtv = host.rtv(Some(texture), record.desc().as_ref());
+        let Some(rtv) = host.rtv(Some(texture), record.desc().as_ref()) else {
+            return;
+        };
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             if let Some((_, before)) = list.transition(record.resource, RENDER_TARGET) {
@@ -1385,7 +1428,7 @@ extern "system" fn clear_rtv(
                     State(RENDER_TARGET as i32),
                 )]);
             }
-            list.list.ClearRenderTargetView(rtv, color, rects);
+            list.list.ClearRenderTargetView(rtv.handle, color, rects);
         }
     }
     #[cfg(not(windows))]
@@ -1428,11 +1471,13 @@ extern "system" fn clear_dsv(
         if crate::resource::depth_and_unordered(record.resource) {
             crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        let dsv = host.dsv(texture, record.depth_desc().as_ref());
+        let Some(dsv) = host.dsv(texture, record.depth_desc().as_ref()) else {
+            return;
+        };
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
             list.list
-                .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+                .ClearDepthStencilView(dsv.handle, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
     }
     #[cfg(not(windows))]

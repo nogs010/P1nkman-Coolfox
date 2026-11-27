@@ -122,15 +122,33 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 /// Kept lean on host RAM so 16 GB PCs stay below Windows' 50% WDDM Shared GPU
 /// Memory cap during heavy scene cuts (e.g. heist getaway).
 fn kept() -> u64 {
-    if on_card() {
-        256 << 20
-    } else if crate::residency::critical_commit() {
-        32 << 20
-    } else if crate::residency::pressured() {
-        64 << 20
-    } else {
-        192 << 20
+    static ASKED: OnceLock<Option<u64>> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| crate::residency::env_override_u64("VICTORY_SEND_SPARE_MB"));
+    match asked {
+        Some(mb) => mb.saturating_mul(1 << 20),
+        None if on_card() => 256 << 20,
+        None if crate::residency::critical_commit() => 32 << 20,
+        None if crate::residency::limited_host_ram() => 128 << 20,
+        None => 192 << 20,
     }
+}
+
+pub(super) fn trim() {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if crate::residency::critical_commit() || crate::host::emergency_pressure() {
+        let dropped = std::mem::take(&mut *spare);
+        drop(spare);
+        drop(dropped);
+        return;
+    }
+    const WARM_CAP: u64 = 64 << 20;
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let mut dropped = Vec::new();
+    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
+        dropped.push(spare.remove(0));
+    }
+    drop(spare);
+    drop(dropped);
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -225,42 +243,93 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut direct_moves: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        let direct = shadow.card_direct();
+        let from = if direct { shadow.span().0 as usize } else { shadow.card_data() as usize };
+        if direct {
+            direct_moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        } else {
+            moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, direct));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, direct) = work[i];
         let mut to = to as *mut [u32; 2];
+        let mut scratch = [0u8; SHORT];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
+            if direct {
+                let len = b - a;
+                crate::host::copy_mapped(scratch.as_mut_ptr(), (from + a) as *const u8, len, false);
+                for (k, chunk) in scratch[..len].chunks_exact(4).enumerate() {
+                    let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    // SAFETY: inside `memory`, room reserved above.
+                    unsafe {
+                        to.write([(a + k * 4) as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            } else {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
                 }
             }
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    let total_moved: u64 = moves.iter().chain(&direct_moves).map(|m| m.2 as u64).sum();
+    STATS[0].fetch_add(total_moved, Ordering::Relaxed);
+    STATS[1].fetch_add((moves.len() + direct_moves.len()) as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
+    if !moves.is_empty() {
+        crate::shadow::copy_all(moves);
+    }
+    let direct_total: u64 = direct_moves.iter().map(|m| m.2 as u64).sum();
+    if !direct_moves.is_empty() {
+        const CHUNK: usize = 256 << 10;
+        let direct_bytes = direct_total as usize;
+        if direct_bytes >= CHUNK {
+            let mut parts: Vec<(usize, usize, usize)> = Vec::with_capacity(direct_moves.len() + direct_bytes / CHUNK);
+            for (src, dst, len) in direct_moves {
+                let mut off = 0;
+                while off < len {
+                    let n = (len - off).min(CHUNK);
+                    parts.push((src + off, dst + off, n));
+                    off += n;
+                }
+            }
+            if parts.len() > 1 {
+                crate::land::each_under(parts.len(), &|i| {
+                    let (src, dst, len) = parts[i];
+                    crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+                });
+            } else if let Some(&(src, dst, len)) = parts.first() {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        } else {
+            for (src, dst, len) in direct_moves {
+                crate::host::copy_mapped(dst as *mut u8, src as *const u8, len, false);
+            }
+        }
+    }
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }

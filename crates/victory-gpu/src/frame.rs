@@ -184,12 +184,10 @@ pub(crate) extern "system" fn wait(
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
-        std::thread::sleep(limit);
+        pace_sleep(limit);
         TIMEOUT
     } else {
-        if !wait.is_zero() {
-            std::thread::sleep(wait);
-        }
+        pace_sleep(wait);
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
@@ -221,6 +219,31 @@ pub(crate) extern "system" fn wait(
         "frame wait"
     );
     hr
+}
+
+fn pace_sleep(dur: Duration) {
+    if dur.is_zero() {
+        return;
+    }
+    if dur >= Duration::from_millis(1) {
+        std::thread::sleep(dur);
+        return;
+    }
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        #[cfg(windows)]
+        {
+            // SAFETY: cooperative yield to any ready thread on this core.
+            let yielded = unsafe { windows_sys::Win32::System::Threading::SwitchToThread() };
+            if yielded == 0 {
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        std::hint::spin_loop();
+    }
 }
 
 /// How even the frames are (`VICTORY_TIMER_LOG=1`): the times between frame

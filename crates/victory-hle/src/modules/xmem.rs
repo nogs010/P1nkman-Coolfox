@@ -10,6 +10,9 @@
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -19,9 +22,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Memory::{
     CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
-    MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
-    MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    MEM_RESERVE_PLACEHOLDER, MEM_RESET, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+    MapViewOfFile3, MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE,
+    SEC_COMMIT, SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree,
+    VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -49,6 +53,12 @@ pub(crate) fn on_wine() -> bool {
 
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
+/// Exact bytes of physical-page sections currently owned by the title
+/// (`XMemAllocatePhysicalPages` / `Section::drop`), reported in
+/// `XMemGetWorkingSetStatistics` instead of host GPU VRAM commit.
+static TITLE_PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Exact bytes of default-heap allocations currently owned by the title.
+static TITLE_HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
@@ -196,6 +206,9 @@ pub extern "system" fn XMemVirtualAlloc(
 /// each, with how much so far. (For placing it: memory the CPU reaches
 /// uncached or write-combined is memory it does not read.)
 fn note_protection(protect: u32, kind: u32, flags: u64, at: usize, size: usize) {
+    if at != 0 {
+        victory_gpu::title_memory_protection(at, size, protect);
+    }
     type Seen = std::collections::HashMap<(u32, u32, u64), (u64, usize)>;
     static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
     let (n, bytes) = {
@@ -353,6 +366,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        TITLE_HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
         user.cast()
     }
 }
@@ -371,6 +385,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        TITLE_HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -398,6 +413,9 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// File backing for `VICTORY_FILE_PHYSICAL=1` / `auto`: keeps the mapping alive
+    /// and deletes the temporary file on drop.
+    backing: Option<(std::fs::File, PathBuf)>,
 }
 
 impl Section {
@@ -437,7 +455,7 @@ impl Section {
             if run == 0 {
                 continue; // another worker committed it meanwhile
             }
-            if !commit(base + page * PAGE, run * PAGE) {
+            if !commit(base + page * PAGE, run * PAGE, self.backing.is_some()) {
                 return None;
             }
             for p in page..page + run {
@@ -465,7 +483,8 @@ impl Section {
         if lean() && done() {
             return true;
         }
-        if !counted(Call::Commit, || commit(base, len)) {
+        let file_backed = self.backing.is_some();
+        if !counted(Call::Commit, || commit(base, len, file_backed)) {
             return false;
         }
         for p in pages {
@@ -484,6 +503,7 @@ unsafe impl Sync for Section {}
 impl Drop for Section {
     fn drop(&mut self) {
         use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        TITLE_PHYSICAL_BYTES.fetch_sub(self.pages * PAGE, Ordering::Relaxed);
         if let Some(&base) = self.window.get()
             && base != 0
         {
@@ -497,6 +517,10 @@ impl Drop for Section {
         victory_gpu::title_memory_section_gone(self.handle as usize);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
+        if let Some((file, path)) = self.backing.take() {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 
@@ -637,6 +661,206 @@ fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
     PAGES.write().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Returns true if `dir`'s drive is backed by an NVMe storage bus
+/// (`STORAGE_ADAPTER_DESCRIPTOR.BusType == BusTypeNvme (17)`), queried without
+/// requiring administrator privileges (`dwDesiredAccess = 0`).
+#[cfg(windows)]
+fn is_nvme_volume(dir: &std::path::Path) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+
+    let Some(drive) = dir.to_str().and_then(|s| {
+        let b = s.as_bytes();
+        (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then_some(b[0] as char)
+    }) else {
+        return false;
+    };
+    let vol: Vec<u16> = format!("\\\\.\\{drive}:\0").encode_utf16().collect();
+    // SAFETY: read-only metadata query on a drive handle with `dwDesiredAccess = 0`.
+    let handle = unsafe {
+        CreateFileW(
+            vol.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional: [u8; 4],
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct StorageAdapterDescriptor {
+        version: u32,
+        size: u32,
+        maximum_transfer_length: u32,
+        maximum_physical_pages: u32,
+        alignment_mask: u32,
+        adapter_uses_pio: u8,
+        adapter_scans_down: u8,
+        command_queueing: u8,
+        accelerated_transfer: u8,
+        bus_type: u8,
+        _pad: [u8; 3],
+        bus_major_version: u16,
+        bus_minor_version: u16,
+        srb_type: u8,
+        address_type: u8,
+        _tail: [u8; 16],
+    }
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    const STORAGE_ADAPTER_PROPERTY: u32 = 1;
+    const PROPERTY_STANDARD_QUERY: u32 = 0;
+    const BUS_TYPE_NVME: u8 = 17;
+    let query = StoragePropertyQuery {
+        property_id: STORAGE_ADAPTER_PROPERTY,
+        query_type: PROPERTY_STANDARD_QUERY,
+        additional: [0; 4],
+    };
+    let mut desc = StorageAdapterDescriptor::default();
+    let mut returned = 0u32;
+    // SAFETY: valid input/output buffers and open volume handle.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&raw const query).cast(),
+            size_of_val(&query) as u32,
+            (&raw mut desc).cast(),
+            size_of_val(&desc) as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: closing the handle we just opened.
+    unsafe { CloseHandle(handle) };
+    ok != 0 && returned >= 25 && desc.bus_type == BUS_TYPE_NVME
+}
+
+#[cfg(not(windows))]
+fn is_nvme_volume(_dir: &std::path::Path) -> bool {
+    false
+}
+
+fn file_physical_dir() -> PathBuf {
+    std::env::var_os("VICTORY_FILE_PHYSICAL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(|b| PathBuf::from(b).join("victory").join("physical"))
+        })
+        .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))
+        .or_else(|| std::env::var_os("VICTORY_CACHE_DIR").map(PathBuf::from))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+}
+
+fn file_physical_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| match std::env::var("VICTORY_FILE_PHYSICAL") {
+        Ok(v) if v.trim() == "1" => true,
+        Ok(v) if v.trim() == "0" => false,
+        Ok(v) if v.trim().eq_ignore_ascii_case("auto") => {
+            let mut perf = PERFORMANCE_INFORMATION {
+                cb: size_of::<PERFORMANCE_INFORMATION>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: sized structure.
+            let tight_ram = unsafe { K32GetPerformanceInfo(&mut perf, perf.cb) != 0 }
+                && (perf.PhysicalTotal as u64).saturating_mul(perf.PageSize as u64) <= 20 * (1u64 << 30);
+            let dir = file_physical_dir();
+            let nvme = tight_ram && is_nvme_volume(&dir);
+            tracing::info!(
+                mode = "auto",
+                tight_ram,
+                nvme,
+                dir = %dir.display(),
+                "VICTORY_FILE_PHYSICAL auto probe"
+            );
+            nvme
+        }
+        _ => false,
+    });
+    *ON
+}
+
+fn create_physical_section(size: usize) -> Option<(HANDLE, Option<(std::fs::File, PathBuf)>)> {
+    if file_physical_enabled() {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = file_physical_dir();
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let path = dir.join(format!(
+                "victory-physical-{}-{}.bin",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            #[cfg(windows)]
+            let open = {
+                use std::os::windows::fs::OpenOptionsExt;
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(0x0400_0000 /* FILE_FLAG_DELETE_ON_CLOSE */)
+                    .share_mode(0x0000_0004 /* FILE_SHARE_DELETE */)
+                    .open(&path)
+            };
+            #[cfg(not(windows))]
+            let open = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path);
+            if let Ok(file) = open {
+                if file.set_len(size as u64).is_ok() {
+                    // SAFETY: `file` remains open in the returned tuple.
+                    let handle = unsafe {
+                        CreateFileMappingW(
+                            file.as_raw_handle() as HANDLE,
+                            std::ptr::null(),
+                            PAGE_READWRITE,
+                            (size as u64 >> 32) as u32,
+                            size as u32,
+                            std::ptr::null(),
+                        )
+                    };
+                    if !handle.is_null() {
+                        return Some((handle, Some((file, path))));
+                    }
+                }
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        tracing::warn!(
+            mb = size >> 20,
+            "VICTORY_FILE_PHYSICAL=1 requested but file-backed section failed; falling back to pagefile"
+        );
+    }
+
+    // SAFETY: plain section creation.
+    let handle = unsafe {
+        CreateFileMappingW(
+            INVALID_HANDLE_VALUE,
+            std::ptr::null(),
+            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            (size as u64 >> 32) as u32,
+            size as u32,
+            std::ptr::null(),
+        )
+    };
+    if handle.is_null() { None } else { Some((handle, None)) }
+}
+
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
 pub extern "system" fn XMemAllocatePhysicalPages(
     flags: u64,
@@ -651,44 +875,29 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     let Some(size) = n.checked_mul(PAGE).filter(|&s| s > 0) else {
         return 0;
     };
-    // A pagefile-backed section of `size` bytes, its pages committed when
-    // first mapped or written (`commit`): the title asks for 6.1
-    // GiB at once, which a busy host often cannot commit (error 1450).
-    // SAFETY: plain section creation.
-    let handle = unsafe {
-        CreateFileMappingW(
-            INVALID_HANDLE_VALUE,
-            std::ptr::null(),
-            // Under Wine a committed section is a sparse file, free until
-            // touched, and committing a reserved one page by page costs a
-            // wineserver request each that scans every range committed so
-            // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
-            (size as u64 >> 32) as u32,
-            size as u32,
-            std::ptr::null(),
-        )
-    };
-    if handle.is_null() {
+    let Some((handle, backing)) = create_physical_section(size) else {
         let error = std::io::Error::last_os_error();
         tracing::warn!(n, %error, "XMemAllocatePhysicalPages failed");
         // SAFETY: checked non-null.
         unsafe { count.write(0) };
         return 0;
-    }
+    };
+    let file_backed = backing.is_some();
     tracing::debug!(
         n,
         flags = format_args!("{flags:#x}"),
+        file_backed,
         "XMemAllocatePhysicalPages"
     );
-    // For the GPU side's in-place census: only a committed section can be
-    // opened as a host heap.
-    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    // For the GPU side's in-place census: file-backed mappings have storage.
+    victory_gpu::title_memory_section(handle as usize, size as u64, on_wine() || file_backed);
+    TITLE_PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let section = Arc::new(Section {
         handle,
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        backing,
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -726,6 +935,32 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
     drop(table);
+    if !gone.is_empty() {
+        let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+        for slice in &gone {
+            if slice.section.backing.is_none()
+                && !on_wine()
+                && let Some(&base) = slice.section.window.get()
+                && base != 0
+                && shown.at(slice).is_empty()
+                && (slice.section.committed[slice.index / 64].load(Ordering::Acquire)
+                    >> (slice.index % 64)
+                    & 1)
+                    != 0
+            {
+                // SAFETY: removed from `table.pages` and not present in `SHOWN`;
+                // resetting allows Windows to discard RAM pages without pagefile I/O.
+                unsafe {
+                    VirtualAlloc(
+                        (base + slice.index * PAGE) as *const c_void,
+                        PAGE,
+                        MEM_RESET,
+                        PAGE_READWRITE,
+                    );
+                }
+            }
+        }
+    }
     drop(gone);
     1
 }
@@ -757,7 +992,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        if !commit(at.Value as usize, len) {
+        if !commit(at.Value as usize, len, slice.section.backing.is_some()) {
             tracing::warn!(error = %std::io::Error::last_os_error(), n, "physical pages not committed for a write");
             return None;
         }
@@ -1781,8 +2016,8 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
-fn commit(base: usize, len: usize) -> bool {
-    if on_wine() {
+fn commit(base: usize, len: usize, file_backed: bool) -> bool {
+    if on_wine() || file_backed {
         return true; // sections are committed whole there
     }
     // SAFETY: `[base, base + len)` is a view of a reserved section.
@@ -1930,9 +2165,22 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = victory_gpu::console::current().title_memory();
+    let title_limit = (gpu_optimal + standard).saturating_sub(TRANSFERRED.load(Ordering::Relaxed));
+    // Report the title's own physical + heap allocations rather than the
+    // process's total WDDM commit (which includes host VRAM + shadow copies):
+    // otherwise on Series S with 11-13 GB host VRAM in use, the title would
+    // believe it is >200% over its 7.6 GB console budget and evict textures.
+    let tracked = TITLE_PHYSICAL_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(TITLE_HEAP_BYTES.load(Ordering::Relaxed));
+    let title_used = if tracked > 0 {
+        tracked.min(counters.PagefileUsage.max(tracked)).min(title_limit)
+    } else {
+        counters.PagefileUsage.min(title_limit)
+    };
     let stats = WorkingSet {
-        title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_limit,
+        title_used,
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
