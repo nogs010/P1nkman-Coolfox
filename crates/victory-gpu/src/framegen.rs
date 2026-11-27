@@ -315,6 +315,36 @@ static API: OnceLock<Api> = OnceLock::new();
 /// Whether frame generation is currently armed on the presenter.
 static ARMED: AtomicBool = AtomicBool::new(false);
 
+/// Live user toggle (F4 while our window is focused; starts enabled).
+static USER_ON: AtomicBool = AtomicBool::new(true);
+
+/// Polls F4 (ignoring Alt+F4) when our process owns the foreground window.
+/// Toggles `USER_ON` on rising edge and returns the current desired state.
+fn user_enabled() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F4, VK_MENU};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    static DOWN: AtomicBool = AtomicBool::new(false);
+    // SAFETY: plain Win32 key state query.
+    let down = unsafe { GetAsyncKeyState(i32::from(VK_F4)) } < 0
+        && unsafe { GetAsyncKeyState(i32::from(VK_MENU)) } >= 0;
+    if !DOWN.swap(down, Ordering::Relaxed) && down {
+        let mut process = 0u32;
+        // SAFETY: plain Win32 foreground window query.
+        unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+        if process == std::process::id() {
+            let now = !USER_ON.fetch_xor(true, Ordering::Relaxed);
+            tracing::info!(
+                enabled = now,
+                "FSR 3 frame generation: toggled via F4"
+            );
+            return now;
+        }
+    }
+    USER_ON.load(Ordering::Relaxed)
+}
+
 /// Total frames presented by the proxy swap chain (including generated frames).
 static SHOWN: AtomicU64 = AtomicU64::new(0);
 
@@ -836,6 +866,11 @@ impl Presentation {
                 waited_ms = take(&WAITED_US) / 1000,
                 "FSR 3 frame generation: presents since last report"
             );
+        }
+        if !user_enabled() {
+            let _ = take_inputs();
+            self.disable(chain);
+            return false;
         }
         let Some(input) = take_inputs()
             .filter(|i| i.frame.render.into_iter().zip(display).all(|(r, d)| r > 0 && r <= d))
