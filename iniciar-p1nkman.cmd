@@ -13,15 +13,17 @@ set "VICTORY_AMBIENT=1.1"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT_SETTLE=250,3"
 
-rem === Upscaler nativo do jogo (evita fallback pesado do FSR4 na NVIDIA) + Resolucao (opcoes: 1280x720, 1664x936, 1920x1080) ===
-set "VICTORY_UPSCALER=6"
+rem === Upscaler FidelityFX (FSR 3.1.x) + Frame Generation 2x (requer DLLs oficiais AMD FidelityFX SDK 2.4 em fidelityfx\) ===
+set "VICTORY_UPSCALER=7"
 set "VICTORY_OUTPUT=1280x720"
+set "VICTORY_FSR_FRAMEGEN=1"
+set "VICTORY_FIDELITYFX_DIR=%~dp0fidelityfx"
 
 rem === Guardrails 16 GB RAM + 12 GB VRAM (RTX 3060) em modo Xbox Series S ===
 set "VICTORY_RESIDENCY=1"
 set "VICTORY_RESIDENCY_LIMITED=1"
 set "VICTORY_WAIT_RESIDENT=0"
-set "VICTORY_LEVELS_ON_DEMAND=0"
+set "VICTORY_LEVELS_ON_DEMAND=1"
 set "VICTORY_TEXTURE_MAX=512"
 set "VICTORY_WINDOW_BUDGET_MB=384"
 set "VICTORY_CARD_WINDOWS_MB=512"
@@ -64,7 +66,7 @@ set "VICTORY_GUARD_HOT=150"
 
 rem === HUD e Log ===
 set "VICTORY_PANEL=1"
-set "VICTORY_LOG=warn,victory_gpu::host=info,victory_gpu::port=info,victory_gpu::inplace=info"
+set "VICTORY_LOG=warn,victory_gpu::host=info,victory_gpu::framegen=info,victory_hle::modules::fidelityfx=info,victory_gpu::port=info,victory_gpu::inplace=info"
 
 if not "%~1"=="" (echo Este iniciador nao aceita argumentos. & pause & exit /b 2)
 if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (echo Jogo nao encontrado. Edite VICTORY_GAME_DIR no iniciador. & pause & exit /b 1)

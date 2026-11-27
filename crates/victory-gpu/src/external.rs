@@ -9,6 +9,24 @@ use windows::Win32::Graphics::Direct3D12::{
 
 use crate::object::This;
 
+pub use crate::framegen::{enabled as framegen_enabled, load as load_framegen};
+
+/// Per-frame camera, jitter and texture metadata captured from an upscale
+/// dispatch for FSR 3 frame generation.
+#[derive(Clone, Copy)]
+pub struct FrameInputs {
+    pub render: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub frame_time_ms: f32,
+    pub reset: bool,
+    /// `[camera_near, camera_far, camera_fov_y, view_space_to_meters]`.
+    pub camera: [f32; 4],
+    pub flags: u32,
+    pub depth_desc: [u32; 8],
+    pub motion_desc: [u32; 8],
+}
+
 /// The host D3D12 device, created on first use; `None` without a host GPU.
 pub fn host_device() -> Option<ID3D12Device> {
     crate::host::host().map(|h| h.device.clone())
@@ -42,6 +60,21 @@ impl Recording<'_> {
     /// Access flushes any pending host barriers before the provider runs.
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
+    }
+
+    /// Hands this upscale's depth, motion vectors and camera parameters to
+    /// FSR 3 frame generation (published when this list is submitted).
+    pub fn frame_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+        if !crate::framegen::enabled() {
+            return;
+        }
+        let (Some(depth), Some(motion)) = (
+            crate::resource::host_texture_arc(depth),
+            crate::resource::host_texture_arc(motion),
+        ) else {
+            return;
+        };
+        crate::framegen::record(self.0, crate::framegen::Inputs { depth, motion, frame });
     }
 }
 

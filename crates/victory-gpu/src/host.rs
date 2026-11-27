@@ -9590,6 +9590,8 @@ struct Presenter {
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
     panel: panel::Panel,
+    /// Optional AMD FSR 3 frame generation (2x) attached to the proxy swap chain.
+    framegen: Option<crate::framegen::Presentation>,
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9960,7 +9962,13 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
+        let text = match crate::framegen::shown_per_frame() {
+            1 => format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
+            per => format!(
+                " | VIctory {fps:.0} fps (FSR3 FG {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame",
+                fps * f64::from(per)
+            ),
+        };
         let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
@@ -10072,6 +10080,9 @@ impl Host {
         if (p.width, p.height, p.format) != (width, height, format) {
             // Presents sent ahead hold back buffers until they have run.
             settle_now(WHY_SYNC);
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.disable(&p.swap_chain);
+            }
             // SAFETY: no back buffer is held; every submission was waited for.
             let resized = unsafe {
                 p.swap_chain
@@ -10244,9 +10255,20 @@ impl Host {
             } else {
                 crate::popwatch::take(&self.device, list, texture)
             };
+            if let Some(fg) = p.framegen.as_mut() {
+                if composed {
+                    fg.keep_hudless(&self.device, copy, texture, state, [width, height]);
+                } else {
+                    fg.keep_hudless(
+                        &self.device,
+                        copy,
+                        &back,
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        [width, height],
+                    );
+                }
+            }
             p.panel.draw(self, copy, &back, (width, height), format);
-            #[cfg(not(feature = "diagnostics"))]
-            let _ = frame;
             if composed {
                 list.ResourceBarrier(&[transition(
                     &back,
@@ -10265,6 +10287,10 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
+            let generated = p
+                .framegen
+                .as_mut()
+                .is_some_and(|fg| fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame));
             copy.close();
             let flown = match slot {
                 Some(i) => {
@@ -10291,6 +10317,12 @@ impl Host {
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            if let Some(fg) = p.framegen.as_mut() {
+                fg.count_shown(&p.swap_chain);
+                if generated {
+                    fg.presented(&p.swap_chain, frame);
+                }
+            }
             showing.next("the frame meter");
             if status == windows::Win32::Foundation::S_OK {
                 p.panel.frame(p.meter.line_due());
@@ -10332,9 +10364,16 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
+            let (swap_chain, framegen) =
+                match crate::framegen::Presentation::create(&factory, &self.queue, hwnd, &desc) {
+                    Some((swap_chain, fg)) => (swap_chain, Some(fg)),
+                    None => (
+                        factory
+                            .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                            .cast::<IDXGISwapChain3>()?,
+                        None,
+                    ),
+                };
             let copy = self.new_list()?;
             copy.close();
             tracing::info!(width, height, format = format.0, "presenting to a window");
@@ -10350,6 +10389,7 @@ impl Host {
                 meter: Meter::new(),
                 composer: None,
                 panel: panel::Panel::new(),
+                framegen,
             })
         }
     }

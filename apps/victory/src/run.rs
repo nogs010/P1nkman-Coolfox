@@ -84,6 +84,23 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        if std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1") {
+            let ffx_dir = cfg.fidelityfx_dir.clone().unwrap_or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|e| e.parent().map(|d| d.join("fidelityfx")))
+                    .unwrap_or_else(|| std::path::PathBuf::from("fidelityfx"))
+            });
+            match victory_hle::modules::fidelityfx::use_host_dir_fsr3(&ffx_dir)
+                .and_then(|()| victory_hle::modules::fidelityfx::load_framegen(&ffx_dir).map(|_| ()))
+            {
+                Ok(()) => println!("fsr3 framegen  enabled (2x) from {}", ffx_dir.display()),
+                Err(why) => println!(
+                    "fsr3 framegen  off ({why}; place amd_fidelityfx_upscaler_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll in {})",
+                    ffx_dir.display()
+                ),
+            }
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes

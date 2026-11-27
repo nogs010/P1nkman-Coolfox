@@ -2482,6 +2482,18 @@ pub(crate) fn host_resource<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+/// The `Arc<HostTexture>` backing title texture `this`, for external providers
+/// (such as FSR 3 frame generation) that read its resource and tracked state
+/// at presentation time.
+#[cfg(windows)]
+pub(crate) fn host_texture_arc(this: This) -> Option<std::sync::Arc<HostTexture>> {
+    if this.is_null() {
+        return None;
+    }
+    let (host, _) = hosted(this, true)?;
+    Some(host)
+}
+
 /// Whether `this` is a valid title resource created by this runtime.
 #[cfg(windows)]
 pub(crate) fn is_resource(this: This) -> bool {
