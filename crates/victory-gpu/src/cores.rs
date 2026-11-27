@@ -202,8 +202,10 @@ pub(crate) fn settle() {
             Some((own, _)) if lane => own,
             _ => &helpers,
         };
+        // (None: the selection is cleared, the thread goes by the process's.)
+        let at = if sets.is_empty() { null } else { sets.as_ptr() };
         // SAFETY: a handle kept open, and the system's own set ids.
-        unsafe { SetThreadSelectedCpuSets(thread as _, sets.as_ptr(), sets.len() as u32) };
+        unsafe { SetThreadSelectedCpuSets(thread as _, at, sets.len() as u32) };
     }
     tracing::info!(on = one.is_some(), core = ?one.as_ref().map(|o| &o.0), "the submitting thread has a core of its own (VICTORY_LANE_CORE)");
     tracing::info!(
@@ -260,8 +262,10 @@ fn ask(what: &str, from: u32) {
         // change while the title runs, and `settle` follows it)
         (fast_sets(&sets, false), sets.len())
     });
-    // All alike (or nothing known): nothing to ask for.
-    if fast.is_empty() {
+    // All alike (or nothing known): nothing to ask for, unless the submitting
+    // thread is to have a core of its own (`VICTORY_LANE_CORE=1`), which a
+    // processor of one class of cores (Ryzen 5 5600X) needs as much.
+    if fast.is_empty() && !lane_core() {
         return;
     }
     // SAFETY: our own thread; the handle stays open.
@@ -297,6 +301,19 @@ mod tests {
     /// `n` sets of one class, two to a core, from id 256.
     fn alike(n: u32) -> Vec<(u32, u8, u8)> {
         (0..n).map(|i| (256 + i, 0, (i / 2) as u8)).collect()
+    }
+
+    #[test]
+    fn one_class_of_six_cores_gives_the_lane_the_last_core() {
+        // A Ryzen 5 5600X: six cores of one class, two sets each.
+        let sets = alike(12);
+        assert!(fast_by_class(&sets).is_empty());
+        let (own, others) = one_core(&sets).unwrap();
+        assert_eq!(own, vec![266, 267]);
+        assert_eq!(others.len(), 10);
+        assert!(!others.contains(&266) && !others.contains(&267));
+        // Fewer than six cores: none.
+        assert!(one_core(&alike(10)).is_none());
     }
 
     #[test]
