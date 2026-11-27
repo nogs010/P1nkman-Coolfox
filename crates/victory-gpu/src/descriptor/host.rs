@@ -170,6 +170,9 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    /// Lock-free mirror of each slot's raw `ID3D12Resource` pointer (0 = None)
+    /// so `HostHeap::keep` skips the per-slot mutex on the common unchanged case.
+    kept_raw: Box<[std::sync::atomic::AtomicUsize]>,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1750,6 +1753,7 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept_raw: (0..count + extra).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2906,16 +2910,24 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
+        use std::sync::atomic::Ordering;
+        use windows::core::Interface;
+        let idx = index as usize;
+        let Some(slot) = self.kept.get(idx) else {
             return;
         };
+        let raw = resource.as_ref().map_or(0usize, |r| r.as_raw() as usize);
+        if self.kept_raw[idx].load(Ordering::Acquire) == raw {
+            return;
+        }
         let old = {
-            use windows::core::Interface;
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+            if slot.as_ref().map_or(0usize, |r| r.as_raw() as usize) == raw {
+                self.kept_raw[idx].store(raw, Ordering::Release);
                 return;
             }
+            self.kept_raw[idx].store(raw, Ordering::Release);
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through

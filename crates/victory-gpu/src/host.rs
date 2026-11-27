@@ -3273,21 +3273,30 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
-    let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let mut places: ByCopy<usize> = ByCopy::default();
+    let mut last_ptr = 0usize;
+    let mut last_idx = usize::MAX;
     let scanning = std::time::Instant::now();
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step {
-                let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
-                    shadow.writes_pending().then(|| {
+                if !shadow.writes_pending() {
+                    continue;
+                }
+                let ptr = Arc::as_ptr(shadow) as usize;
+                let idx = if ptr == last_ptr {
+                    last_idx
+                } else {
+                    let i = *places.entry(ptr).or_insert_with(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
                         spans.len() - 1
-                    })
-                });
-                if let Some(i) = *place {
-                    let s = &mut spans[i];
-                    (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
-                }
+                    });
+                    last_ptr = ptr;
+                    last_idx = i;
+                    i
+                };
+                let s = &mut spans[idx];
+                (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len));
             }
         }
     }
@@ -6015,17 +6024,30 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+            let mut last_ptr = 0usize;
+            let mut last_span = (usize::MAX, 0usize);
             for list in runs {
                 for step in &list.deferred().copies {
                     if let Step::Refresh(shadow, address, len) = step
                         && shadow.asked_ahead()
                     {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+                        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+                        if ptr == last_ptr {
+                            last_span = (last_span.0.min(*address), last_span.1.max(*address + *len));
+                        } else {
+                            if last_ptr != 0 {
+                                let span = spans.entry(last_ptr).or_insert(last_span);
+                                *span = (span.0.min(last_span.0), span.1.max(last_span.1));
+                            }
+                            last_ptr = ptr;
+                            last_span = (*address, *address + *len);
+                        }
                     }
                 }
+            }
+            if last_ptr != 0 {
+                let span = spans.entry(last_ptr).or_insert(last_span);
+                *span = (span.0.min(last_span.0), span.1.max(last_span.1));
             }
             let ranges: Vec<(usize, usize)> = spans.into_values().collect();
             #[cfg(feature = "diagnostics")]

@@ -325,8 +325,10 @@ pub(crate) fn card_room_kept() -> u64 {
     card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
-/// The copies in the card's memory.
-static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
+/// The copies in the card's memory, cached with their `[start, end)` title
+/// address spans so range queries (`send_copied`) avoid upgrading thousands
+/// of non-overlapping `Weak<Shadow>` handles.
+static CARDED: Mutex<Vec<(usize, usize, std::sync::Weak<Shadow>)>> = Mutex::new(Vec::new());
 
 /// The copies in the card's memory whose CPU side changed since
 /// [`card_dirty`] last took what changed: each once (its `touched` going up
@@ -356,7 +358,9 @@ fn card_joins(shadow: &Arc<Shadow>) {
     if let Some(card) = &shadow.card {
         let _ = card.me.set(Arc::downgrade(shadow));
     }
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(shadow));
+    let start = shadow.start as usize;
+    let end = (shadow.start + shadow.len) as usize;
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).push((start, end, Arc::downgrade(shadow)));
 }
 
 /// Since the last frame line: bytes copied to card sides and the ranges
@@ -379,7 +383,7 @@ pub(crate) fn card_stats() -> [u64; 10] {
     for (i, stat) in CARD_STATS.iter().enumerate() {
         out[i] = stat.swap(0, Ordering::Relaxed);
     }
-    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|w| w.strong_count() > 0).count() as u64;
+    out[7] = CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|(_, _, w)| w.strong_count() > 0).count() as u64;
     out[8] = CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
         + WINDOW_MAPPED_BYTES.load(Ordering::Relaxed);
@@ -420,21 +424,16 @@ fn take_before_spare(alloc_size: u64) -> Option<ID3D12Resource> {
 }
 
 fn put_before_spare(alloc_size: u64, buf: ID3D12Resource) {
-    const MAX_SPARES: usize = 256;
-    const MAX_BYTES: u64 = 32 << 20;
+    let pressured = crate::residency::critical_commit();
+    let max_spares = if pressured { 64 } else { 256 };
+    let max_bytes = if pressured { 4 << 20 } else { 32 << 20 };
     let mut guard = BEFORE_SPARES.lock().unwrap_or_else(|e| e.into_inner());
     let pool = guard.get_or_insert_with(|| BeforeSpares {
         buckets: std::collections::HashMap::new(),
         count: 0,
         bytes: 0,
     });
-    if crate::residency::critical_commit() {
-        pool.buckets.clear();
-        pool.count = 0;
-        pool.bytes = 0;
-        return;
-    }
-    if pool.count < MAX_SPARES && pool.bytes.saturating_add(alloc_size) <= MAX_BYTES {
+    if pool.count < max_spares && pool.bytes.saturating_add(alloc_size) <= max_bytes {
         pool.buckets.entry(alloc_size).or_default().push(buf);
         pool.count += 1;
         pool.bytes += alloc_size;
@@ -751,7 +750,7 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
         out.sort_by_key(|(shadow, _)| shadow.start);
         static CALLS: AtomicU64 = AtomicU64::new(0);
         if CALLS.fetch_add(1, Ordering::Relaxed).is_multiple_of(1024) {
-            carded.retain(|weak| weak.strong_count() > 0);
+            carded.retain(|(_, _, weak)| weak.strong_count() > 0);
         }
         return out;
     }
@@ -759,7 +758,7 @@ fn card_dirty_from(sent_as: u64, listed: bool) -> Vec<(Arc<Shadow>, Vec<(usize, 
         TOUCHED_ALL.store(false, Ordering::Release);
         TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
-    carded.retain(|weak| {
+    carded.retain(|(_, _, weak)| {
         let Some(shadow) = weak.upgrade() else {
             return false;
         };
@@ -850,14 +849,26 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 /// CPU side held the same before or not. Left out is what shaders in the air
 /// may be writing (such a copy waits for them, or is done on the card).
 pub(crate) fn send_copied(dst: usize, len: usize) {
-    for shadow in carded_copies() {
+    let end_dst = dst.saturating_add(len);
+    let hits: Vec<Arc<Shadow>> = {
+        let carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
+        carded
+            .iter()
+            .filter(|&&(start, end, _)| dst < end && end_dst > start)
+            .filter_map(|(_, _, w)| w.upgrade())
+            .collect()
+    };
+    for shadow in hits {
         let (start, end) = (shadow.start as usize, (shadow.start + shadow.len) as usize);
-        let (from, to) = (dst.max(start), (dst + len).min(end));
+        let (from, to) = (dst.max(start), end_dst.min(end));
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
+        let busy: Vec<(usize, usize)> = if shadow.has_pending.load(Ordering::Acquire) {
+            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect()
+        } else {
+            Vec::new()
+        };
         for (a, b) in outside(from, to, busy) {
             shadow.copy(a, b);
         }
@@ -866,7 +877,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
 
 /// The copies in the card's memory (diagnostics: `crate::host::upcheck`).
 pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
-    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(std::sync::Weak::upgrade).collect()
+    CARDED.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(|(_, _, w)| w.upgrade()).collect()
 }
 
 /// Ranges in order, those that overlap or touch as one.
@@ -5908,9 +5919,10 @@ fn take_exact_spare(alloc_size: u64) -> Option<ExactSpare> {
 }
 
 fn put_exact_spares(items: Vec<(u64, ExactSpare)>) {
-    const MAX_SPARES: usize = 1024;
-    const MAX_SPARE_BYTES: u64 = 64 << 20;
-    const MAX_POOLED_SIZE: u64 = 4 << 20;
+    let pressured = crate::residency::critical_commit();
+    let max_spares: usize = if pressured { 384 } else { 1024 };
+    let max_spare_bytes: u64 = if pressured { 16 << 20 } else { 64 << 20 };
+    let max_pooled_size: u64 = if pressured { 256 << 10 } else { 4 << 20 };
     let mut dropped: Vec<ExactSpare> = Vec::new();
     {
         let mut guard = EXACT_SPARES.lock().unwrap_or_else(|e| e.into_inner());
@@ -5919,26 +5931,36 @@ fn put_exact_spares(items: Vec<(u64, ExactSpare)>) {
             count: 0,
             bytes: 0,
         });
-        if crate::residency::critical_commit() {
-            for (_, mut v) in pool.buckets.drain() {
-                dropped.append(&mut v);
+        for (cap, spare) in items {
+            if cap <= max_pooled_size
+                && pool.count < max_spares
+                && pool.bytes.saturating_add(cap) <= max_spare_bytes
+            {
+                pool.buckets.entry(cap).or_default().push(spare);
+                pool.count += 1;
+                pool.bytes += cap;
+            } else {
+                dropped.push(spare);
             }
-            pool.count = 0;
-            pool.bytes = 0;
-            for (_, s) in items {
-                dropped.push(s);
-            }
-        } else {
-            for (cap, spare) in items {
-                if cap <= MAX_POOLED_SIZE
-                    && pool.count < MAX_SPARES
-                    && pool.bytes.saturating_add(cap) <= MAX_SPARE_BYTES
-                {
-                    pool.buckets.entry(cap).or_default().push(spare);
-                    pool.count += 1;
-                    pool.bytes += cap;
-                } else {
-                    dropped.push(spare);
+        }
+        // Under commit pressure, trim oversized buckets down to the lean cap
+        // rather than draining to 0 (which causes 377 CreateCommittedResource/frame!).
+        if pressured && (pool.count > max_spares || pool.bytes > max_spare_bytes) {
+            let mut sizes: Vec<u64> = pool.buckets.keys().copied().collect();
+            sizes.sort_unstable_by(|a, b| b.cmp(a));
+            for sz in sizes {
+                if pool.count <= max_spares && pool.bytes <= max_spare_bytes {
+                    break;
+                }
+                if let Some(v) = pool.buckets.get_mut(&sz) {
+                    while let Some(s) = v.pop() {
+                        pool.count -= 1;
+                        pool.bytes -= sz;
+                        dropped.push(s);
+                        if pool.count <= max_spares && pool.bytes <= max_spare_bytes {
+                            break;
+                        }
+                    }
                 }
             }
         }
