@@ -2827,33 +2827,37 @@ impl HostHeap {
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
-                let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
-                // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
-                    return None;
-                }
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
-                    ready: (0, 0, false),
-                    tabled: None,
+            let (at, twin, listed) = {
+                let made = if let Some(made) = views.made.get(&words) {
+                    made
+                } else {
+                    let view = super::view_at(words[1], words[2])?;
+                    let at = 2 * views.made.len() as u32;
+                    // (A constant buffer's bytes are copied for each draw.)
+                    if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                        return None;
+                    }
+                    let twin = twinned(&view);
+                    let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+                    let listed = Listed {
+                        kind: crate::draw::view_kind(&view),
+                        texture: is_texture_view(&view),
+                        ready: (0, 0, false),
+                        tabled: None,
+                    };
+                    views.made.entry(words).or_insert(ListView { view, at, twin, kept, listed })
                 };
-                views.made.insert(words, ListView { view, at, twin, kept, listed });
-            }
-            let made = &views.made[&words];
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+                self.keep_ref(index, made.kept.as_ref());
+                (made.at, made.twin, made.listed)
+            };
+            self.copy_from(index, views.slot(at));
+            if twin && twins {
+                self.copy_from(self.raw + index, views.slot(at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.keep(index, made.kept.clone());
-            Some(made.listed)
+            Some(listed)
         })
     }
 
@@ -2906,6 +2910,22 @@ impl HostHeap {
             null_buffer_view(self.at(self.raw + index));
             self.put(self.raw + index);
         }
+    }
+
+    /// Like [`HostHeap::keep`], borrowing `resource` so the common unchanged
+    /// fast path avoids `ID3D12Resource::clone()` (`AddRef` + `Release`).
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        use std::sync::atomic::Ordering;
+        use windows::core::Interface;
+        let idx = index as usize;
+        if idx >= self.kept_raw.len() {
+            return;
+        }
+        let raw = resource.map_or(0usize, |r| r.as_raw() as usize);
+        if self.kept_raw[idx].load(Ordering::Acquire) == raw {
+            return;
+        }
+        self.keep(index, resource.cloned());
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
