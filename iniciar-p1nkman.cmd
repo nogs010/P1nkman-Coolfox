@@ -49,7 +49,8 @@ set "VICTORY_THIN_THREADS=6"
 set "VICTORY_JOIN_PARTS=8"
 set "VICTORY_UPLOAD_AHEAD=1"
 
-set "VICTORY_PORT_CONSTANTS=1"
+rem Port 1 desligado sem Resizable BAR (na RTX 3060 sem ReBAR, Port 1=0 cortou o tempo de GPU pela metade: 109 -> 56 ms!)
+set "VICTORY_PORT_CONSTANTS=0"
 set "VICTORY_PORT_DESCRIPTORS=1"
 set "VICTORY_PORT_GUARD=1"
 set "VICTORY_PORT_JOURNAL=1"
