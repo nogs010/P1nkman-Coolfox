@@ -11,15 +11,14 @@ set "VICTORY_PORT_RT=0"
 set "VICTORY_AMBIENT=1.1"
 set "VICTORY_AMBIENT_SETTLE=250,3"
 
-rem === Guardrails 16 GB RAM + 12 GB VRAM (RTX 3060) ===
-set "VICTORY_WINDOW_BUDGET_MB=512"
-set "VICTORY_CARD_WINDOWS_MB=1024"
-set "VICTORY_CARD_BUFFERS_MB=512"
-set "VICTORY_TEXTURE_MAX=512"
-set "VICTORY_PIPELINE_WORKERS=2"
-rem VICTORY_COMPILER_GUARD ja vem ativo por padrao
+rem === Guardrails 16 GB RAM + 12 GB VRAM (RTX 3060) em modo Xbox Series S ===
+set "VICTORY_WINDOW_BUDGET_MB=1024"
+set "VICTORY_CARD_WINDOWS_MB=1536"
+set "VICTORY_CARD_BUFFERS_MB=768"
+set "VICTORY_PIPELINE_WORKERS=3"
+rem VICTORY_TEXTURE_MAX (1024 -> 512 @92% -> 256 @97%) e VICTORY_COMPILER_GUARD ja vem ativos por padrao
 
-rem === Passo 1 (por partes): base estavel primeiro, Ports 1/2/6/7 desligados ate estabilizar ===
+rem === Base de performance avatarmanz + Renderer Ports 1, 2, 6 e 7 (Port 5 CBV desligado: NVIDIA 1M heap) ===
 set "VICTORY_TEXTURE_NO_WAIT=1"
 set "VICTORY_RELAY=2"
 set "VICTORY_WIDE_BACK=1"
@@ -34,14 +33,14 @@ set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_CARD_AWAKE=1"
 set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_THIN=1"
-set "VICTORY_THIN_THREADS=4"
+set "VICTORY_THIN_THREADS=6"
 set "VICTORY_JOIN_PARTS=8"
-set "VICTORY_UPLOAD_AHEAD=0"
+set "VICTORY_UPLOAD_AHEAD=1"
 
-set "VICTORY_PORT_CONSTANTS=0"
-set "VICTORY_PORT_DESCRIPTORS=0"
-set "VICTORY_PORT_GUARD=0"
-set "VICTORY_PORT_JOURNAL=0"
+set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_PORT_DESCRIPTORS=1"
+set "VICTORY_PORT_GUARD=1"
+set "VICTORY_PORT_JOURNAL=1"
 set "VICTORY_INPLACE_PROBE=0"
 
 rem === HUD e Log ===
@@ -61,9 +60,9 @@ if exist "%VICTORY_DATA_DIR%\7952987A\saves" (
   if errorlevel 8 (echo Falha no backup dos saves. & pause & exit /b 1)
 )
 set "P1_LOG=%P1_LOG_DIR%\p1nkman-%STAMP%.log"
-echo P1nkman meu-pc-v2 (Ports 1/2/6/7 + guardrails RTX 3060 12GB / 16GB RAM). Log: %P1_LOG%
+echo P1nkman meu-pc-v2 (Series S + Ports 1/2/6/7 + guardrails RTX 3060 12GB / 16GB RAM). Log: %P1_LOG%
 pushd "%~dp0"
-"%~dp0target\release\victory.exe" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute > "%P1_LOG%" 2>&1
+"%~dp0target\release\victory.exe" run --console series-s "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --execute > "%P1_LOG%" 2>&1
 set "P1_CODE=%ERRORLEVEL%"
 popd
 echo Encerrado com codigo %P1_CODE%. Log: %P1_LOG%
