@@ -7398,7 +7398,14 @@ impl HostList {
     /// memory at `dst` when the list is submitted.
     pub(crate) fn defer_fill(&self, dst: *mut u8, src: *const u8, len: usize) {
         let src = self.forward_fill(src as usize, len);
-        self.deferred()
+        let mut deferred = self.deferred();
+        if let Some(Step::Fill(d, s, n, None)) = deferred.copies.last_mut()
+            && continues((*d, *s, *n), (dst as usize, src, len))
+        {
+            *n += len;
+            return;
+        }
+        deferred
             .copies
             .push(Step::Fill(dst as usize, src, len, None));
     }
@@ -8916,21 +8923,25 @@ impl Batch {
 
     /// The fills noted are done.
     fn fill(&mut self) {
-        // Below this many the threads cost more than they save.
+        // Below this many (and below `PARALLEL_BYTES`) the threads cost more than they save.
         const FEW: usize = 96;
         const PART: usize = 64;
+        const PARALLEL_BYTES: usize = 512 << 10;
         if self.fills.is_empty() {
             return;
         }
         let started = std::time::Instant::now();
-        if self.fills.len() < FEW {
+        coalesce_fills(&mut self.fills);
+        let total_bytes: usize = self.fills.iter().map(|f| f.2).sum();
+        if self.fills.len() < FEW && (self.fills.len() < 2 || total_bytes < PARALLEL_BYTES) {
             for (dst, src, len) in self.fills.drain(..) {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
             let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            let part = if fills.len() < FEW { 1 } else { PART };
+            crate::shadow::wide_each(fills.len().div_ceil(part), move |i| {
+                for &(dst, src, len) in fills.iter().skip(i * part).take(part) {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
@@ -8994,8 +9005,8 @@ impl Batch {
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
         // One write-watch asking for the copies that lie close together,
-        // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        // not one per copy. Skip collecting when `ask_once` already stands.
+        let ahead = self.refreshes.len() > 1 && !crate::watch::kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9007,7 +9018,12 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        let refresh_bytes: usize = if self.refreshes.len() >= 2 && self.refreshes.len() < 4 {
+            self.refreshes.iter().map(|r| r.2.saturating_sub(r.1)).sum()
+        } else {
+            0
+        };
+        if wide_refresh() && (self.refreshes.len() >= 4 || (self.refreshes.len() >= 2 && refresh_bytes >= 256 << 10)) {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -9057,6 +9073,28 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+/// Coalesces adjacent contiguous `(dst, src, len)` upload fills in place so
+/// fewer `copy_mapped` calls are made.
+fn coalesce_fills(fills: &mut Vec<(usize, usize, usize)>) -> usize {
+    if fills.len() < 2 {
+        return 0;
+    }
+    let mut write = 0usize;
+    let mut merged = 0usize;
+    for read in 1..fills.len() {
+        let next = fills[read];
+        if continues(fills[write], next) {
+            fills[write].2 += next.2;
+            merged += 1;
+        } else {
+            write += 1;
+            fills[write] = next;
+        }
+    }
+    fills.truncate(write + 1);
+    merged
+}
+
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {

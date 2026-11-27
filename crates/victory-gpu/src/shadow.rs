@@ -48,6 +48,8 @@ pub(crate) struct Shadow {
     /// a range holds in part cannot say so in `copied`. Locked inside
     /// `copied`'s lock.
     ranged: Mutex<[(usize, usize, u64); 2]>,
+    /// Fast-path mirror of whether `ranged` has ever been written.
+    has_ranged: std::sync::atomic::AtomicBool,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1673,10 +1675,36 @@ fn workers() -> &'static Workers {
     workers
 }
 
+std::thread_local! {
+    /// Non-zero while executing inside [`wide`] or [`wide_each`], preventing
+    /// nested fan-out from pushing sub-jobs back onto a busy worker pool.
+    static IN_WIDE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn in_wide() -> bool {
+    IN_WIDE.with(|d| d.get() > 0)
+}
+
+struct WideDepthGuard;
+
+impl WideDepthGuard {
+    fn enter() -> Self {
+        IN_WIDE.with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for WideDepthGuard {
+    fn drop(&mut self) {
+        IN_WIDE.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
-    if jobs.len() < 2 {
+    if jobs.len() < 2 || in_wide() {
+        let _depth = WideDepthGuard::enter();
         for job in jobs {
             job();
         }
@@ -1695,7 +1723,10 @@ fn wide(jobs: Vec<Job>) {
             let done = done.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
             queue.push_back(Box::new(move || {
-                job();
+                {
+                    let _depth = WideDepthGuard::enter();
+                    job();
+                }
                 if done.0.fetch_sub(1, Ordering::AcqRel) == 1 {
                     let _g = done.1.lock().unwrap_or_else(|e| e.into_inner());
                     done.2.notify_all();
@@ -1740,8 +1771,11 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
     if n == 0 {
         return;
     }
-    if n == 1 {
-        work(0);
+    if n == 1 || in_wide() {
+        let _depth = WideDepthGuard::enter();
+        for i in 0..n {
+            work(i);
+        }
         return;
     }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3410,6 +3444,7 @@ impl Shadow {
             len,
             copied: Mutex::new(vec![0; pages as usize]),
             ranged: Mutex::default(),
+            has_ranged: Default::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: Default::default(),
@@ -4253,6 +4288,9 @@ impl Shadow {
     /// The latest asking after which a range that holds `[from, to)` was
     /// taken whole (0: none is known). The caller holds `copied`'s lock.
     fn ranged(&self, from: usize, to: usize) -> u64 {
+        if !self.has_ranged.load(Ordering::Acquire) {
+            return 0;
+        }
         let ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
         ranged.iter().filter(|r| r.0 <= from && to <= r.1).map(|r| r.2).max().unwrap_or(0)
     }
@@ -4407,6 +4445,7 @@ impl Shadow {
             if to - from >= ranged[1].1 - ranged[1].0 {
                 ranged[1] = (from, to, now);
             }
+            self.has_ranged.store(true, Ordering::Release);
         }
         bytes
     }
@@ -4418,7 +4457,7 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < LONG || !crate::watch::light() || in_wide() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }

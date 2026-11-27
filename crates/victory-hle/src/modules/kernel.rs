@@ -434,6 +434,61 @@ pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> 
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+fn cooperative_sleep_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var_os("VICTORY_COOPERATIVE_SLEEP").is_some_and(|v| v == "0"))
+}
+
+/// Breaks the Win32 `Sleep(0)` priority-inversion trap on 6-core PCs: `Sleep(0)`
+/// only yields to equal-or-higher priority threads and starves `BELOW_NORMAL`
+/// workers. Trying `SwitchToThread()` first lets any ready worker run without
+/// adding a 1 ms sleep penalty. `VICTORY_COOPERATIVE_SLEEP=0` restores raw `Sleep(0)`.
+pub extern "system" fn Sleep(ms: u32) {
+    #[cfg(windows)]
+    {
+        if ms == 0 && cooperative_sleep_enabled() {
+            // SAFETY: cooperatively yields current timeslice to any ready thread on this core.
+            if unsafe { windows_sys::Win32::System::Threading::SwitchToThread() } != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        // SAFETY: standard Win32 Sleep call.
+        unsafe { windows_sys::Win32::System::Threading::Sleep(ms) };
+    }
+    #[cfg(not(windows))]
+    {
+        if ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(ms)));
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Cooperative `SleepEx(0, FALSE)` companion to [`Sleep`]; alertable waits and
+/// non-zero durations forward straight to host `SleepEx`.
+pub extern "system" fn SleepEx(ms: u32, alertable: i32) -> u32 {
+    #[cfg(windows)]
+    {
+        if ms == 0 && alertable == 0 && cooperative_sleep_enabled() {
+            // SAFETY: cooperatively yields current timeslice without suppressing APCs.
+            if unsafe { windows_sys::Win32::System::Threading::SwitchToThread() } != 0 {
+                return 0;
+            }
+            std::hint::spin_loop();
+        }
+        // SAFETY: standard Win32 SleepEx call.
+        unsafe { windows_sys::Win32::System::Threading::SleepEx(ms, alertable) }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = alertable;
+        Sleep(ms);
+        0
+    }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -469,6 +524,8 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(Sleep),
+            hle_export!(SleepEx),
         ],
     }
 }

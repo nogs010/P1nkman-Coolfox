@@ -732,7 +732,10 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
             tally(0, 1);
             tally(1, ((last - first) * (PAGE >> 10)) as u64);
         }
-        let mut pages: Vec<(usize, u16)> = Vec::new();
+        if count == 0 {
+            return Some(Vec::new());
+        }
+        let mut pages: Vec<(usize, u16)> = Vec::with_capacity(count.min(4096));
         for &at in &found[..count] {
             let (page, part) = (at / PAGE, 1u16 << (at % PAGE / KERNEL_PAGE));
             match pages.last_mut() {
@@ -761,8 +764,21 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     ask_ahead_held(ranges, false);
 }
 
+/// Fast lock-free mirror of `journal().kept` so `Batch::flush_all` skips
+/// building and sorting thousands of `ask_ahead` ranges when `ask_once` stands.
+static KEPT_STANDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn kept() -> bool {
+    KEPT_STANDING.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): skip allocating,
+    // filtering, and sorting thousands of ranges only to discard them.
+    if !held && KEPT_STANDING.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -1105,6 +1121,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         let mut j = journal_mut();
         j.ahead_asked = now;
         j.kept = !ahead.is_empty();
+        KEPT_STANDING.store(j.kept, std::sync::atomic::Ordering::Release);
         j.ahead.set(ahead);
         return;
     }
@@ -1115,6 +1132,7 @@ fn ask_rest(ranges: &[(usize, usize)], held: bool) {
         j.notes.note(page, parts, now);
     }
     j.kept = !ahead.is_empty();
+    KEPT_STANDING.store(j.kept, std::sync::atomic::Ordering::Release);
     j.ahead.set(ahead);
 }
 
@@ -1170,6 +1188,7 @@ pub(crate) fn ask_once_end() {
     let mut j = journal_mut();
     if j.kept {
         j.kept = false;
+        KEPT_STANDING.store(false, std::sync::atomic::Ordering::Release);
         j.ahead.clear();
     }
 }
