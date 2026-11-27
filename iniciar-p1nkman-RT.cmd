@@ -12,7 +12,7 @@ set "VICTORY_RT_MISS=0"
 set "VICTORY_LOW_EARLY_MB=1536"
 
 rem === Upscaler FidelityFX (FSR 3.1.x) + Frame Generation 2x (F4 liga/desliga) ===
-set "VICTORY_FRAME_INTERVAL_MS=0"
+set "VICTORY_FRAME_INTERVAL_MS=12.5"
 set "VICTORY_UPSCALER=7"
 set "VICTORY_OUTPUT=1920x1080"
 set "VICTORY_FSR_FRAMEGEN=1"

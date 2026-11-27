@@ -14,7 +14,7 @@ set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT_SETTLE=250,3"
 
 rem === Upscaler FidelityFX (FSR 3.1.x) + Frame Generation 2x (F4 liga/desliga; requer DLLs oficiais AMD FidelityFX SDK 2.4 em fidelityfx\) ===
-set "VICTORY_FRAME_INTERVAL_MS=0"
+set "VICTORY_FRAME_INTERVAL_MS=12.5"
 set "VICTORY_UPSCALER=7"
 set "VICTORY_OUTPUT=1920x1080"
 set "VICTORY_FSR_FRAMEGEN=1"
