@@ -5862,16 +5862,18 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     const LATELY: u64 = 1024;
     /// Amortize eviction scans so thousands of live entries never cause O(N^2) stalls.
     const SWEEP_EVERY: u64 = 4096;
-    /// Per-shard bounds for the recycled buffer pool (512 total spares, 12 MiB total).
-    const MAX_SPARES_PER_SHARD: usize = 32;
-    const MAX_SPARE_BYTES_PER_SHARD: u64 = 768 << 10;
+    /// Per-shard bounds for the recycled buffer pool (1024 total spares, 64 MiB total max;
+    /// cleared immediately under `critical_commit()`). Power-of-2 buckets (`>= 4 KiB`)
+    /// match D3D12's internal 64 KiB resource alignment and maximize reuse across view sizes.
+    const MAX_SPARES_PER_SHARD: usize = 64;
+    const MAX_SPARE_BYTES_PER_SHARD: u64 = 4 << 20;
     const MAX_POOLED_SIZE: u64 = 1 << 20;
     /// The largest, and no view the title made on purpose: off its dwords.
     const MOST: u64 = 64 << 20;
     if len == 0 || len > MOST || !address.is_multiple_of(4) {
         return None;
     }
-    let alloc_size = len.next_multiple_of(256);
+    let alloc_size = len.next_power_of_two().max(4096);
     EXACT_STATS[0].fetch_add(1, Ordering::Relaxed);
     let now = EXACT_TICK.fetch_add(1, Ordering::Relaxed) + 1;
     let shard = &EXACT[exact_shard(address, len)];
@@ -5913,7 +5915,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
         }
         for key in evicted {
             if let Some((shadow, _)) = guard.map.remove(&key) {
-                let cap = shadow.len.next_multiple_of(256);
+                let cap = shadow.len.next_power_of_two().max(4096);
                 if cap <= MAX_POOLED_SIZE
                     && guard.spare_count < MAX_SPARES_PER_SHARD
                     && guard.spare_bytes.saturating_add(cap) <= MAX_SPARE_BYTES_PER_SHARD
