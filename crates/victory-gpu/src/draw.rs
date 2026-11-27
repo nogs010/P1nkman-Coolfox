@@ -685,13 +685,16 @@ fn sweep_per_heap() -> bool {
 pub(crate) struct BufferSweep {
     passes: u64,
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
+    /// Cached `(key, written)` per slot alongside `ranges.0` so unchanged slots
+    /// reuse their resolved `(Shadow, from, to)` without repeating `buffer_copy`.
+    keys: Vec<(u64, bool)>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self { passes: 0, ranges: HeapRanges(Vec::new()), keys: Vec::new(), unwatched: Default::default() }
     }
 }
 
@@ -935,16 +938,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep { passes, ranges, keys, unwatched } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
+    let spread_part = (!all && heap_spread()).then(|| ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32));
     let slots = if all {
-        ranges.0.clear();
         host.buffer_slots()
-    } else if heap_spread() {
+    } else if let Some((part, _)) = spread_part {
         // The written ones, and this pass's part of the others.
-        let (part, parts) = ((*passes % HEAP_ROUND) as u32, HEAP_ROUND as u32);
-        ranges.forget_part(part, parts);
         let mut slots = host.buffer_slots_of::<{ HEAP_ROUND as u32 }>(part);
         slots.extend(changed);
         slots
@@ -968,14 +969,25 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
     }
     let heap = Shared(heap);
-    // What a slot of the title's shows: its copy and range, and whether it is
-    // an unordered view.
+    let prev_ranges = &ranges.0;
+    let prev_keys = &*keys;
+    // What a slot of the title's shows: its copy and range, key, and whether it
+    // is an unordered view. Unchanged slots hit the lock-free cache and skip
+    // `mirror` + `buffer_copy` + `shadow::exact` completely.
     let look = |index: u32| {
         // A draw's table's: the draw brings what it reads up to date.
         if host.copied_tabled(index, frame) {
             return None;
         }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+        let handle = heap.handle(index)?;
+        if let Some(&(prev_key, prev_written)) = prev_keys.get(index as usize)
+            && prev_key != 0
+            && let Some(Some(prev_range)) = prev_ranges.get(index as usize)
+            && host.quick_key_matches(index, handle, prev_key)
+        {
+            return Some((prev_key, prev_range.clone(), prev_written));
+        }
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -984,7 +996,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
-        Some(((shadow, address, address + len), written))
+        let key = crate::descriptor::host::HostHeap::handle_key(handle);
+        Some((key, (shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -1007,14 +1020,33 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
+    if all {
+        ranges.0.clear();
+        keys.clear();
+    } else if let Some((part, parts)) = spread_part {
+        ranges.forget_part(part, parts);
+        keys.iter_mut().skip(part as usize).step_by(parts as usize).for_each(|k| *k = (0, false));
+    }
     for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
-        let range = shows.map(|(range, written)| {
-            if written {
-                unordered.push(range.clone());
+        let (key_entry, range) = match shows {
+            Some((key, range, written)) => {
+                if written {
+                    unordered.push(range.clone());
+                }
+                ((key, written), Some(range))
             }
-            range
-        });
+            None => ((0, false), None),
+        };
         ranges.set(index, range);
+        let slot = index as usize;
+        if key_entry.0 != 0 {
+            if slot >= keys.len() {
+                keys.resize(slot + 1, (0, false));
+            }
+            keys[slot] = key_entry;
+        } else if slot < keys.len() {
+            keys[slot] = (0, false);
+        }
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);

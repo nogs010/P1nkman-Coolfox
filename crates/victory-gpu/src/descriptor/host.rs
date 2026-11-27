@@ -3256,6 +3256,33 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
+    /// The `(generation << 32) | index` key of a title descriptor handle, or 0
+    /// if the handle does not carry `VIEW_TAG`.
+    #[inline]
+    pub(crate) fn handle_key(handle: u64) -> u64 {
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag == VIEW_TAG { u64::from(generation) << 32 | u64::from(i) } else { 0 }
+    }
+
+    /// Lock-free check that slot `index` still holds the same live view `key`
+    /// already mirrored and resolved by `heap_buffer_pass` on a previous pass.
+    #[inline]
+    pub(crate) fn quick_key_matches(&self, index: u32, handle: u64, key: u64) -> bool {
+        if key == 0 || index >= self.count || !quick_mirror() {
+            return false;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG || (u64::from(generation) << 32 | u64::from(i)) != key {
+            return false;
+        }
+        self.quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+            && view_at(i, generation).is_some()
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
