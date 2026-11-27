@@ -5,9 +5,10 @@ if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\paulo\Downloads\G
 set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache"
 
-rem === Fase 2: Meta 20-30 FPS (sem RT primeiro; para Fase 3 troque VICTORY_BVH_BUILDER=1 e VICTORY_PORT_RT=1) ===
+rem === Fase 2: Meta 20-30 FPS (sem RT primeiro; para Fase 3 troque VICTORY_BVH_BUILDER=1, VICTORY_PORT_RT=1 e VICTORY_RT_MISS=0) ===
 set "VICTORY_BVH_BUILDER="
 set "VICTORY_PORT_RT=0"
+set "VICTORY_RT_MISS=1"
 set "VICTORY_AMBIENT=1.1"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT_SETTLE=250,3"
