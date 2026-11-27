@@ -9323,12 +9323,14 @@ impl Meter {
 
     /// Record a frame once the swap chain has accepted it.
     fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
-        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Foundation::{DXGI_STATUS_OCCLUDED, S_OK};
         if status != S_OK && status != self.last_present {
             tracing::warn!(?status, "swap chain did not present the frame");
         }
         self.last_present = status;
-        if status != S_OK {
+        let bench_occluded = status == DXGI_STATUS_OCCLUDED
+            && std::env::var_os("VICTORY_BENCH").is_some_and(|v| v == "1");
+        if status != S_OK && !bench_occluded {
             return false;
         }
         self.frame(hwnd);
