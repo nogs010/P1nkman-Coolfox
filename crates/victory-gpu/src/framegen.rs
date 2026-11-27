@@ -49,18 +49,18 @@ const OVERRIDE_VERSION: u64 = 0x5;
 const PROVIDER_VERSION: u64 = 0x6;
 const CREATE: u64 = 0x2_0001;
 const CONFIGURE: u64 = 0x2_0002;
-const PREPARE: u64 = 0x2_0007;
-const VERSION: u64 = 0x2_000a;
-const SWAPCHAIN_WAIT: u64 = 0x3_0005;
-const SWAPCHAIN_CREATE: u64 = 0x3_0007;
+const PREPARE: u64 = 0x2_000c;
+const VERSION: u64 = 0x2_000e;
+const SWAPCHAIN_CREATE: u64 = 0x3_0006;
+const SWAPCHAIN_WAIT: u64 = 0x3_0007;
 const SWAPCHAIN_KEY_VALUE: u64 = 0x3_0008;
-const SWAPCHAIN_VERSION: u64 = 0x3_000a;
+const SWAPCHAIN_VERSION: u64 = 0x3_000b;
 
 // Key for SWAPCHAIN_KEY_VALUE: frame pacing tuning.
 const KEY_FRAME_PACING: u64 = 2;
 
 // Resource description fields.
-const TEXTURE_2D: u32 = 1;
+const TEXTURE_2D: u32 = 2;
 const RGBA8_UNORM: u32 = 10;
 
 // FfxApiResourceState bitflags.
@@ -80,7 +80,7 @@ const MOTION_DEPTH_FLAGS: u32 = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
 
 // Optional debug overlay flags (`VICTORY_FSR_FRAMEGEN_DEBUG=1`).
 const FG_DRAW_DEBUG_TEAR_LINES: u32 = 1 << 0;
-const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 3;
+const FG_DRAW_DEBUG_PACING_LINES: u32 = 1 << 4;
 
 #[repr(C)]
 struct Header {
