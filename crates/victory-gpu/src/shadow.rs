@@ -2026,6 +2026,16 @@ impl Drop for Compared {
 /// byte is.
 fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
     let n = now.len().min(was.len());
+    #[cfg(target_arch = "x86_64")]
+    if n >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 detected and `n <= now.len().min(was.len())`.
+        return unsafe { changed_runs_avx2(&now[..n], &was[..n]) };
+    }
+    changed_runs_scalar(&now[..n], &was[..n])
+}
+
+fn changed_runs_scalar(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    let n = now.len().min(was.len());
     let mut runs = Vec::new();
     let mut i = 0;
     while i < n {
@@ -2048,6 +2058,56 @@ fn changed_runs(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
             i += 1;
         }
         runs.push((first, i - first));
+    }
+    runs
+}
+
+/// # Safety
+/// Requires AVX2 and `now.len() == was.len()`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn changed_runs_avx2(now: &[u8], was: &[u8]) -> Vec<(usize, usize)> {
+    use std::arch::x86_64::*;
+    let n = now.len();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(64);
+    let mut push = |from: usize, len: usize| match runs.last_mut() {
+        Some((a, m)) if *a + *m == from => *m += len,
+        _ => runs.push((from, len)),
+    };
+    let mut i = 0;
+    while i + 32 <= n {
+        // SAFETY: `i + 32 <= n` for both slices.
+        let diff_mask: u32 = unsafe {
+            let a = _mm256_loadu_si256(now.as_ptr().add(i).cast());
+            let b = _mm256_loadu_si256(was.as_ptr().add(i).cast());
+            !(_mm256_movemask_epi8(_mm256_cmpeq_epi8(a, b)) as u32)
+        };
+        if diff_mask != 0 {
+            let mut m = diff_mask;
+            while m != 0 {
+                let first = m.trailing_zeros();
+                let count = (m >> first).trailing_ones();
+                push(i + first as usize, count as usize);
+                if first + count >= 32 {
+                    break;
+                }
+                m &= u32::MAX << (first + count);
+            }
+        }
+        i += 32;
+    }
+    while i < n {
+        while i < n && now[i] == was[i] {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let first = i;
+        while i < n && now[i] != was[i] {
+            i += 1;
+        }
+        push(first, i - first);
     }
     runs
 }
@@ -2143,7 +2203,7 @@ pub(crate) static PUT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// `title`, as (offset, bytes) in order, joined where at most `gap` bytes
 /// lie between.
 fn dword_runs(at: usize, title: &[u8], merged: &[u8], gap: usize) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(64);
     for (from, n) in changed_runs(merged, title) {
         // Shaders write dwords: the whole of each.
         let lo = ((at + from) & !3).max(at) - at;
@@ -2173,7 +2233,7 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 #[target_feature(enable = "avx2")]
 unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(64);
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -2245,7 +2305,7 @@ fn word_runs_put(at: usize, title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)
 #[target_feature(enable = "avx2")]
 unsafe fn word_runs_put_avx2(title: &[u8], held: &mut [u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(64);
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -3796,9 +3856,13 @@ impl Shadow {
             // changed; none for a page that is not there (left as it is, and
             // looked at again next time) or that had too many.
             type Done = Option<Vec<(usize, usize)>>;
+            struct Slot<T>(std::cell::UnsafeCell<T>);
+            // SAFETY: each slot `done[i]` is written exclusively by the single task `i`
+            // in `0..stale.len()` and read only after `each_under` joins.
+            unsafe impl<T: Send> Sync for Slot<T> {}
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+            let done: Vec<Slot<Done>> = (0..stale.len()).map(|_| Slot(std::cell::UnsafeCell::new(None))).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -3809,7 +3873,8 @@ impl Shadow {
                     // no two pages are the same.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                        // SAFETY: index `i` is owned exclusively by this invocation.
+                        Ok(runs) => unsafe { *done[i].0.get() = runs },
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -3823,13 +3888,14 @@ impl Shadow {
             }
             let t = under_ns(3, t);
             *runs_left = left.into_inner().max(0) as usize;
-            let mut taken = Vec::new();
+            let mut taken = Vec::with_capacity(stale.len());
             // The runs of all the pages, noted at once (`card.dirty` is
             // sorted and joined when it is taken).
-            let mut changed: Vec<(usize, usize)> = Vec::new();
+            let total_runs: usize = done.iter().filter_map(|s| unsafe { &*s.0.get() }.as_ref()).map(Vec::len).sum();
+            let mut changed: Vec<(usize, usize)> = if self.card.is_some() { Vec::with_capacity(total_runs) } else { Vec::new() };
             let (mut runs_in, mut bytes_in) = (0u64, 0u64);
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+            for (i, slot) in done.into_iter().enumerate() {
+                let Some(runs) = slot.0.into_inner() else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
@@ -3973,6 +4039,9 @@ impl Shadow {
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
             return 0;
+        }
+        if !self.has_pending.load(Ordering::Acquire) {
+            return self.update_free(from, to);
         }
         let mut busy: Vec<(usize, usize)> = self
             .pending
