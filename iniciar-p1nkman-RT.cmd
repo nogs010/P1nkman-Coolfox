@@ -3,7 +3,7 @@ setlocal EnableExtensions DisableDelayedExpansion
 rem Perfil P1nkman-Coolfox (meu-pc-v2) FASE 3 COM RAY TRACING - Ryzen 5 5600X + RTX 3060 12GB + 16GB RAM
 if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\paulo\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
 set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
-set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache"
+set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache-v3"
 
 rem === Fase 3: Ray Tracing ON (RTGI + Reflexos RT na agua e interiores) ===
 set "VICTORY_BVH_BUILDER=1"
