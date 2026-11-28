@@ -1,7 +1,13 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Perfil P1nkman-Coolfox (meu-pc-v2) - Ryzen 5 5600X + RTX 3060 12GB + 16GB RAM
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\paulo\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+rem Perfil P1nkman-Coolfox - Otimizado para PCs intermediarios (ex.: 6c/12t + 12GB VRAM + 16GB RAM)
+rem Defina VICTORY_GAME_DIR no ambiente ou edite a linha abaixo com o caminho da sua pasta do jogo:
+if not defined VICTORY_GAME_DIR (
+  echo Defina VICTORY_GAME_DIR apontando para a pasta do jogo ^(onde esta game_scarlett_master.exe^).
+  echo Exemplo: set "VICTORY_GAME_DIR=C:\Games\GTA6"
+  pause
+  exit /b 1
+)
 set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache-v3"
 
@@ -65,6 +71,10 @@ set "VICTORY_TITLE_PRIORITIES=0"
 set "VICTORY_CARD_AWAKE=0"
 set "VICTORY_SHOW_AFTER=1"
 set "VICTORY_THIN=1"
+set "VICTORY_THIN_THREADS=4"
+set "VICTORY_LAND_THREADS=3"
+set "VICTORY_LAND_SKIP=1"
+set "VICTORY_SUBMIT_FRAMES=2"
 set "VICTORY_ASYNC_SUBMIT=1"
 set "VICTORY_JOIN_PARTS=8"
 set "VICTORY_UPLOAD_AHEAD=1"

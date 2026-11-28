@@ -1,7 +1,12 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-rem Perfil P1nkman-Coolfox (meu-pc-v2) FASE 3 COM RAY TRACING - Ryzen 5 5600X + RTX 3060 12GB + 16GB RAM
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\paulo\Downloads\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+rem Perfil P1nkman-Coolfox COM RAY TRACING - Otimizado para 12GB VRAM + 16GB RAM
+if not defined VICTORY_GAME_DIR (
+  echo Defina VICTORY_GAME_DIR apontando para a pasta do jogo ^(onde esta game_scarlett_master.exe^).
+  echo Exemplo: set "VICTORY_GAME_DIR=C:\Games\GTA6"
+  pause
+  exit /b 1
+)
 set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache-v3"
 
