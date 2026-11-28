@@ -7,6 +7,7 @@ set "VICTORY_DATA_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\data"
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\P1nkman-Coolfox\cache-v3"
 set "VICTORY_SCALAR_SPLITS=0"
 set "VICTORY_LIBRARY=1"
+if not exist "%VICTORY_CACHE_DIR%" mkdir "%VICTORY_CACHE_DIR%"
 if not exist "%~dp0target\release\victory.exe" (echo Compile o programa primeiro. & pause & exit /b 1)
 tasklist /FI "IMAGENAME eq victory.exe" 2>nul | find /I "victory.exe" >nul && (echo Feche o jogo e outros victory.exe antes de aquecer. & pause & exit /b 1)
 echo ============================================================================
