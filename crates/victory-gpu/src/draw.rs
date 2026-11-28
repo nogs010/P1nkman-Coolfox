@@ -4828,15 +4828,20 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
 }
 
 /// The longest wait, in milliseconds, between two looks at a texture slot
-/// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset: about
-/// four seconds counted in passes, as before). The looks back off 1, 2, 4,
-/// ... frames up to it. Measured (run light-22, `crate::texlate`): from
-/// the last look that found a slot's memory away to its upload, half under
-/// 0.5 s but nine in ten under 32 s: the memory had come long before.
+/// whose memory is not there yet (`VICTORY_TEXTURE_LOOK_MS`; unset: 350 ms;
+/// `0`: legacy pass-based `4000 / took` which often saturated to 256 frames /
+/// 15-32 s and left streamed cutscene & open-world textures missing or gray).
 fn look_ms() -> Option<u64> {
     static MS: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MS.get_or_init(|| {
-        let ms = std::env::var("VICTORY_TEXTURE_LOOK_MS").ok()?.trim().parse::<u64>().ok().filter(|&ms| ms > 0)?;
+        let ms = match std::env::var("VICTORY_TEXTURE_LOOK_MS") {
+            Ok(v) => match v.trim().parse::<u64>() {
+                Ok(0) => return None,
+                Ok(ms) => ms,
+                Err(_) => 350,
+            },
+            Err(_) => 350,
+        };
         tracing::info!(ms, "texture slots waiting for their memory are looked at at least this often (VICTORY_TEXTURE_LOOK_MS)");
         Some(ms)
     })

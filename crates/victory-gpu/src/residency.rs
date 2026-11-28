@@ -123,17 +123,16 @@ pub(crate) fn limited_host_ram() -> bool {
 
 fn next_pressure_for_host(was: bool, physical: u64, commit: u64, total_phys: u64) -> bool {
     // On <= 20 GiB RAM hosts (e.g. 16 GB DDR4), Windows normally keeps
-    // `ullAvailPhys` around 1.4-3.0 GiB during gameplay because of standby
-    // file cache and WDDM/file-backed working set. Using 32/64 GB thresholds
-    // (3->5 GiB phys / 4->6 GiB commit) latched `PRESSURED=true` permanently
-    // and triggered a 1 Hz wipe of every upload/send/prelude/scratch/snapshot
-    // pool. Enter pressure at <= 768 MiB phys or <= 2 GiB commit, and clear at
-    // >= 1.25 GiB phys and >= 3 GiB commit.
+    // `ullAvailPhys` around 200-1100 MiB during Open World gameplay due to
+    // standby file cache even when 4.5-8.5 GiB of commit headroom is free.
+    // Enter pressure when physical is critically low (<= 128 MiB), commit is
+    // low (<= 1792 MiB), or both physical <= 256 MiB and commit < 3072 MiB.
+    // All hard commit safety guards remain intact.
     if total_phys > 0 && total_phys <= 20 * GIB {
         if was {
-            physical < 1280 * MIB || commit < 3072 * MIB
+            physical < 256 * MIB || commit < 2560 * MIB || (physical < 384 * MIB && commit < 3584 * MIB)
         } else {
-            physical <= 768 * MIB || commit <= 2048 * MIB
+            physical <= 128 * MIB || commit <= 1792 * MIB || (physical <= 256 * MIB && commit < 3072 * MIB)
         }
     } else if was {
         physical < 5 * GIB || commit < 6 * GIB
