@@ -12,6 +12,9 @@ set "VICTORY_RT_MISS=1"
 set "VICTORY_AMBIENT=0.75"
 set "VICTORY_AMBIENT_AIR=1.5"
 set "VICTORY_AMBIENT_SETTLE=250,3"
+rem VIctory-NVIDIA: pula desfragmentacao de decals (-5.6 ms GPU) + heat-haze borrado + luz de agua quebrada em wave32 (-15 ms GPU)
+set "VICTORY_LEAVE_OUT=02384a60fda6f2d0,731a39171b568298"
+set "VICTORY_WATER_LIGHT=0"
 
 rem === Upscaler FidelityFX (FSR 3.1.x) + Frame Generation 2x (F4 liga/desliga; requer DLLs oficiais AMD FidelityFX SDK 2.4 em fidelityfx\) ===
 set "VICTORY_FRAME_INTERVAL_MS=12.5"
